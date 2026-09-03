@@ -1,4 +1,4 @@
-"""AI summarization via Groq (Llama 3.1 70B) — used for English sources.
+"""AI summarization via Groq (Llama 3.3 70B) — used for English sources.
 
 This client is a drop-in alternative to :class:`AsyncGeminiClient`. It
 satisfies the :class:`daily_bot.llm_client.LLMClient` protocol and can
@@ -8,7 +8,7 @@ Why Groq? The free tier offers 30 req/min and ~1440 req/day — far more
 headroom than the Gemini free tier (5 req/min, 20 req/day). Groq
 inference is also sub-second, so the pipeline finishes much faster.
 
-Why not use Groq for everything? Llama 3.1 70B writes passable PT-BR
+Why not use Groq for everything? Llama 3.3 70B writes passable PT-BR
 but tends to be slightly less natural than Gemini Flash. The orchestrator
 routes English sources to Groq and Portuguese sources to Gemini.
 """
@@ -21,6 +21,7 @@ import logging
 from groq import APIError, AsyncGroq, RateLimitError
 
 from .config import Settings
+from .llm_client import generate_many as _generate_many
 
 logger = logging.getLogger(__name__)
 
@@ -43,12 +44,13 @@ class AsyncGroqClient:
     """
 
     def __init__(self, settings: Settings) -> None:
-        if not settings.groq_api_key:
+        api_key = settings.groq_api_key.get_secret_value()
+        if not api_key:
             raise ValueError(
                 "groq_api_key is required to construct AsyncGroqClient. "
                 "Set GROQ_API_KEY in your environment or .env file."
             )
-        self._client = AsyncGroq(api_key=settings.groq_api_key)
+        self._client = AsyncGroq(api_key=api_key)
         self._model = settings.groq_model
         self._retries = settings.groq_retries
 
@@ -108,10 +110,4 @@ class AsyncGroqClient:
 
     async def generate_many(self, prompts: list[str], concurrency: int) -> list[str | None]:
         """Generate text for multiple prompts concurrently, bounded by `concurrency`."""
-        semaphore = asyncio.Semaphore(concurrency)
-
-        async def _one(prompt: str) -> str | None:
-            async with semaphore:
-                return await self.generate(prompt)
-
-        return await asyncio.gather(*(_one(p) for p in prompts))
+        return await _generate_many(self, prompts, concurrency)

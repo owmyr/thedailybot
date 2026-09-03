@@ -195,6 +195,16 @@
         return `https://placehold.co/600x400/${bg}/${fg}?text=${encodeURIComponent(text)}`;
     }
 
+    function escapeHtml(value) {
+        return String(value ?? '').replace(/[&<>'"]/g, (char) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;'
+        }[char]));
+    }
+
+    function safeHttpUrl(value, fallback = '') {
+        return typeof value === 'string' && /^https?:\/\//i.test(value) ? value : fallback;
+    }
+
     // --- INIT ---
     async function init() {
         const grid = document.getElementById('news-grid');
@@ -228,7 +238,10 @@
                 const fallbackUrl = getBrandedImage("Daily Bot Summary");
                 
                 // 2. Use Real Image if available, otherwise Fallback
-                const realImage = (art.image_url && art.image_url.startsWith('http')) ? art.image_url : fallbackUrl;
+                const realImage = safeHttpUrl(art.image_url, fallbackUrl);
+                const articleUrl = safeHttpUrl(art.url, '#');
+                const title = escapeHtml(art.title || 'Untitled');
+                const summary = escapeHtml(art.summary || 'No summary available.');
 
                 const source = art.source || 'bbc';
                 const sourceBadge = source === 'g1'
@@ -237,17 +250,17 @@
 
                 card.innerHTML = `
                     <div class="aspect-[4/3] w-full overflow-hidden rounded-2xl mb-3 bg-stone-50 relative">
-                        <img src="${realImage}" 
+                         <img src="${escapeHtml(realImage)}"
                              onerror="this.onerror=null;this.src='${fallbackUrl}';"
                              class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700">
                     </div>
                     ${sourceBadge}
                     <div class="flex-1 flex flex-col">
                         <h3 class="font-serif text-xl leading-snug mb-3 group-hover:text-brand-sage transition-colors">
-                            <a href="${art.url}" target="_blank">${art.title || 'Untitled'}</a>
+                            <a href="${escapeHtml(articleUrl)}" target="_blank" rel="noopener noreferrer">${title}</a>
                         </h3>
                         <p class="text-sm text-stone-500 leading-relaxed line-clamp-3 mb-4">
-                            ${art.summary || 'No summary available.'}
+                            ${summary}
                         </p>
                     </div>
                 `;
@@ -258,7 +271,7 @@
 
         } catch (e) {
             console.error(e);
-            loader.innerHTML = `<div class="text-red-400 text-sm">Unable to load briefing.</div>`;
+            loader.textContent = "Unable to load briefing.";
         }
     }
 
@@ -291,7 +304,7 @@
             const data = await res.json();
             
             if (res.ok) {
-                msg.innerHTML = `<span class="text-brand-sage">✓ Welcome to the club. Check your inbox!</span>`;
+                msg.textContent = "✓ Welcome to the club. Check your inbox!";
                 emailInput.value = "";
                 btn.innerText = "Done";
                 btn.classList.add("bg-stone-300", "cursor-not-allowed");
@@ -299,7 +312,7 @@
                 throw new Error(data.message);
             }
         } catch (err) {
-            msg.innerHTML = `<span class="text-red-400">Error: ${err.message || "Please try again."}</span>`;
+            msg.textContent = `Error: ${err.message || "Please try again."}`;
             btn.disabled = false;
             btn.innerText = originalText;
         }

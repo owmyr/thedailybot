@@ -7,15 +7,38 @@
 
 const functions = require("firebase-functions");
 const admin = require("firebase-admin");
-const cors = require("cors")({origin: true});
+const cors = require("cors")({
+  origin: [
+    "https://thedailybot.web.app",
+    "https://news-summary-3baaa.web.app",
+  ],
+});
 const nodemailer = require("nodemailer");
 
-// Use Node's built-in http client for the ip-api.com lookup so we
-// avoid pulling in a heavy HTTP library for a single best-effort call.
-const http = require("http");
+// Enable after registering the production web app with Firebase App Check.
+// Keeping rollout explicit prevents breaking the public form before its
+// reCAPTCHA site key is configured.
+const REQUIRE_APP_CHECK = process.env.REQUIRE_APP_CHECK === "true";
 
 admin.initializeApp();
 const db = admin.firestore();
+
+const verifyAppCheck = async (req, res) => {
+  if (!REQUIRE_APP_CHECK) return true;
+  const token = req.header("X-Firebase-AppCheck");
+  if (!token) {
+    res.status(401).json({message: "App verification required."});
+    return false;
+  }
+  try {
+    await admin.appCheck().verifyToken(token);
+    return true;
+  } catch (error) {
+    console.warn("Invalid App Check token:", error.message);
+    res.status(401).json({message: "App verification failed."});
+    return false;
+  }
+};
 
 // ==========================================================
 //  HTML ESCAPING (XSS protection for AI-generated content)
@@ -23,28 +46,26 @@ const db = admin.firestore();
 const escapeHtml = (str) => {
   if (str == null) return "";
   return String(str)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#039;");
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#039;");
 };
 
 // ==========================================================
 //  EMAIL VALIDATION
 // ==========================================================
 const isInvalidEmail = (email) => {
-  return !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+  return typeof email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 };
 
 // ==========================================================
-//  IP GEOLOCATION (ip-api.com, free tier, no API key)
+//  IP GEOLOCATION (HTTPS country lookup, no API key)
 // ==========================================================
 //
-// ip-api.com is used at subscribe time to record an approximate
-// location for each new subscriber. Returns country/city/timezone/lat/lon
-// from the request IP. We treat this as best-effort telemetry: if the
-// lookup fails or times out, we still complete the subscription.
+// The country code is only used to distinguish Brazilian from global
+// subscribers. This is best-effort telemetry and never blocks signup.
 
 const extractClientIp = (req) => {
   // Firebase Functions runs behind a load balancer that forwards the
@@ -56,45 +77,20 @@ const extractClientIp = (req) => {
   return req.ip || "";
 };
 
-const geolocateIp = (ip) => {
-  return new Promise((resolve) => {
-    if (!ip || ip === "::1" || ip === "127.0.0.1") {
-      // Skip local / loopback addresses; they yield no useful geo data.
-      return resolve(null);
-    }
-    const url = `http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,country,city,timezone,lat,lon`;
-    const request = http.get(url, {timeout: 3000}, (response) => {
-      let data = "";
-      response.on("data", (chunk) => (data += chunk));
-      response.on("end", () => {
-        try {
-          const parsed = JSON.parse(data);
-          if (parsed && parsed.status === "success") {
-            resolve({
-              country: parsed.country || null,
-              city: parsed.city || null,
-              timezone: parsed.timezone || null,
-              lat: typeof parsed.lat === "number" ? parsed.lat : null,
-              lon: typeof parsed.lon === "number" ? parsed.lon : null,
-            });
-          } else {
-            resolve(null);
-          }
-        } catch (err) {
-          console.warn("Failed to parse ip-api response:", err);
-          resolve(null);
-        }
-      });
-    });
-    request.on("error", (err) => {
-      console.warn("ip-api lookup failed:", err.message);
-      resolve(null);
-    });
-    request.on("timeout", () => {
-      request.destroy();
-      resolve(null);
-    });
-  });
+const geolocateIp = async (ip) => {
+  if (!ip || ip === "::1" || ip === "127.0.0.1") return null;
+  try {
+    const response = await fetch(
+        `https://ipapi.co/${encodeURIComponent(ip)}/country/`,
+        {signal: AbortSignal.timeout(3000)},
+    );
+    if (!response.ok) return null;
+    const country = (await response.text()).trim().toUpperCase();
+    return country ? {country, city: null, timezone: null, lat: null, lon: null} : null;
+  } catch (err) {
+    console.warn("Country lookup failed:", err.message);
+    return null;
+  }
 };
 
 // ==========================================================
@@ -140,6 +136,7 @@ const sendWelcomeEmail = async (recipientEmail) => {
 // ==========================================================
 exports.addSubscriber = functions.https.onRequest((req, res) => {
   cors(req, res, async () => {
+    if (!(await verifyAppCheck(req, res))) return;
     if (req.method !== "POST") {
       return res.status(405).json({message: "Method Not Allowed"});
     }
@@ -148,6 +145,7 @@ exports.addSubscriber = functions.https.onRequest((req, res) => {
     if (!email || isInvalidEmail(email)) {
       return res.status(400).json({message: "Please provide a valid email."});
     }
+    const normalizedEmail = String(email).trim().toLowerCase();
 
     const VALID_SOURCES = ["bbc", "g1"];
     let subscriberSources = ["bbc"];
@@ -161,22 +159,17 @@ exports.addSubscriber = functions.https.onRequest((req, res) => {
     // timezone stored below so we can compare the two and prefer the
     // browser value when reasoning about the user's actual locale.
     const browserTimezone =
-      typeof timezone === "string" && timezone.length > 0 ? timezone : null;
+      typeof timezone === "string" && timezone.length > 0 && timezone.length <= 128 ? timezone : null;
 
     try {
       const subscribersRef = db.collection("subscribers");
-
-      const snapshot = await subscribersRef.where("email", "==", email).get();
-      if (!snapshot.empty) {
-        return res.status(409).json({message: "This email is already subscribed."});
-      }
 
       // Best-effort IP geolocation; never block the signup on it.
       const clientIp = extractClientIp(req);
       const geo = await geolocateIp(clientIp);
 
       const doc = {
-        email: email,
+        email: normalizedEmail,
         sources: subscriberSources,
         subscribedAt: admin.firestore.FieldValue.serverTimestamp(),
         country: geo ? geo.country : null,
@@ -186,10 +179,17 @@ exports.addSubscriber = functions.https.onRequest((req, res) => {
         lat: geo ? geo.lat : null,
         lon: geo ? geo.lon : null,
       };
-      await subscribersRef.add(doc);
+      try {
+        await subscribersRef.doc(normalizedEmail).create(doc);
+      } catch (createError) {
+        if (createError.code === 6 || createError.code === "already-exists") {
+          return res.status(409).json({message: "This email is already subscribed."});
+        }
+        throw createError;
+      }
 
       try {
-        await sendWelcomeEmail(email);
+        await sendWelcomeEmail(normalizedEmail);
       } catch (emailError) {
         console.error("Failed to send welcome email:", emailError);
       }
@@ -215,8 +215,8 @@ exports.latestNews = functions.https.onRequest((req, res) => {
       const articles = (data.articles || []).map((a) => ({
         title: escapeHtml(a.title),
         summary: escapeHtml(a.summary),
-        url: a.url,
-        image_url: a.image_url,
+        url: escapeHtml(a.url),
+        image_url: escapeHtml(a.image_url),
         category: escapeHtml(a.category),
         source: escapeHtml(a.source || "bbc"),
       }));
@@ -234,13 +234,20 @@ exports.latestNews = functions.https.onRequest((req, res) => {
 // ==========================================================
 exports.unsubscribeUser = functions.https.onRequest((req, res) => {
   cors(req, res, async () => {
+    if (!(await verifyAppCheck(req, res))) return;
     if (req.method !== "POST") return res.status(405).json({message: "Method not allowed"});
     const {email} = req.body;
     if (!email || isInvalidEmail(email)) return res.status(400).json({message: "Invalid email"});
+    const normalizedEmail = String(email).trim().toLowerCase();
 
     try {
       const ref = db.collection("subscribers");
-      const docs = await ref.where("email", "==", email).get();
+      const directRef = ref.doc(normalizedEmail);
+      const directDoc = await directRef.get();
+      const docs = directDoc.exists ? {
+        empty: false,
+        forEach: (fn) => fn(directDoc),
+      } : await ref.where("email", "==", normalizedEmail).get();
       if (docs.empty) return res.status(404).json({message: "Email not found"});
 
       const batch = db.batch();
@@ -254,3 +261,9 @@ exports.unsubscribeUser = functions.https.onRequest((req, res) => {
     }
   });
 });
+
+exports._helpers = {
+  escapeHtml,
+  isInvalidEmail,
+  extractClientIp,
+};

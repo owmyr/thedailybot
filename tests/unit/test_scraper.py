@@ -12,11 +12,31 @@ from daily_bot.scraper import (
     _extract_article_image,
     _extract_article_text,
     _extract_section,
+    _get_with_retries,
     _normalize_url,
     get_top_story_urls_async,
     scrape_article_content_async,
-    scrape_many,
 )
+
+
+async def test_get_with_retries_recovers_from_gateway_error(monkeypatch):
+    calls = 0
+
+    async def no_sleep(_seconds):
+        return None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        status = 503 if calls < 3 else 200
+        return httpx.Response(status, request=request, text="ok")
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        response = await _get_with_retries(client, "https://example.com")
+
+    assert response.status_code == 200
+    assert calls == 3
 
 
 def test_normalize_https():
@@ -162,37 +182,6 @@ async def test_scrape_article_content_returns_none_on_404():
             client, "https://www.bbc.com/news/articles/missing"
         )
     assert article is None
-
-
-async def test_scrape_many_runs_concurrently_and_skips_failures(test_settings, article_html: str):
-    """scrape_many should gather all URLs and drop None results."""
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if "404" in str(request.url):
-            return httpx.Response(404)
-        return httpx.Response(200, content=article_html.encode())
-
-    transport = httpx.MockTransport(handler)
-
-    # Monkey-patch _build_client to use the mock transport
-    from daily_bot import scraper as scraper_mod
-
-    def _mock_client(_: object) -> httpx.AsyncClient:
-        return httpx.AsyncClient(transport=transport)
-
-    scraper_mod._build_client = _mock_client  # type: ignore[assignment]
-
-    urls = [
-        "https://www.bbc.com/news/articles/ok1",
-        "https://www.bbc.com/news/articles/404page",
-        "https://www.bbc.com/news/articles/ok2",
-    ]
-    results = await scrape_many(test_settings, urls, asyncio.Semaphore(2))
-    assert len(results) == 2
-    assert {r.url for r in results} == {
-        "https://www.bbc.com/news/articles/ok1",
-        "https://www.bbc.com/news/articles/ok2",
-    }
 
 
 async def test_build_client_has_timeout(test_settings):

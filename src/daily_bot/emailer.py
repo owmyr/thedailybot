@@ -13,11 +13,12 @@ Refactored from email_sender.py with:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import smtplib
 import ssl
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -30,6 +31,11 @@ from .config import Settings
 from .models import Summary
 
 logger = logging.getLogger(__name__)
+
+ResultCallback = Callable[
+    [str, str, str | None],
+    Awaitable[None] | None,
+]
 
 TEMPLATE_DIR = Path(__file__).parent / "templates"
 
@@ -54,15 +60,18 @@ def _branded_placeholder(text: str) -> str:
     return f"https://placehold.co/600x300/F0F4F1/709775?text={safe_text}"
 
 
+def _safe_http_url(url: str) -> str:
+    """Allow only web URLs in links and image sources."""
+    return url if url.lower().startswith(("http://", "https://")) else ""
+
+
 def _prepare_article(article: Summary) -> dict[str, str]:
-    raw_img = article.image_url
-    image_src = (
-        raw_img if raw_img and raw_img.startswith("http") else _branded_placeholder("News Update")
-    )
+    raw_img = _safe_http_url(article.image_url)
+    image_src = raw_img if raw_img else _branded_placeholder("News Update")
     return {
         "title": article.title,
         "summary": article.summary,
-        "url": article.url,
+        "url": _safe_http_url(article.url),
         "image_src": image_src,
         "category": article.category,
         "source": article.source or "bbc",
@@ -70,35 +79,87 @@ def _prepare_article(article: Summary) -> dict[str, str]:
 
 
 def render_email_html(summaries: list[Summary]) -> str:
-    """Render the daily digest as branded, escaped HTML."""
+    """Render the daily digest as branded, escaped HTML with inlined CSS."""
     template = _jinja_env.get_template("email.html.j2")
     today_date = datetime.now(UTC).strftime("%A, %B %d")
-    return template.render(
+    html = template.render(
         theme=THEME,
         today_date=today_date,
         articles=[_prepare_article(a) for a in summaries],
         has_articles=bool(summaries),
     )
+    try:
+        import premailer
+
+        return str(
+            premailer.transform(
+                html,
+                keep_style_tags=True,
+                cssutils_logging_level=logging.ERROR,
+            )
+        )
+    except Exception as exc:
+        logger.debug("premailer inlining skipped or failed: %s", exc)
+        return html
 
 
-def _build_message(settings: Settings, recipient: str, html_body: str) -> MIMEMultipart:
+def render_email_text(summaries: list[Summary]) -> str:
+    """Render the daily digest as plain text."""
+    today_date = datetime.now(UTC).strftime("%A, %B %d")
+    lines = [f"The Daily Bot - {today_date}", "=" * 40, ""]
+    if not summaries:
+        lines.append("No news summaries were generated today.")
+        return "\n".join(lines)
+    for i, s in enumerate(summaries, 1):
+        lines.append(f"{i}. {s.title}")
+        if s.category:
+            lines.append(f"   Category: {s.category.upper()} | Source: {s.source.upper()}")
+        lines.append(f"   {s.summary}")
+        if s.url:
+            lines.append(f"   Read more: {s.url}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _build_message(
+    settings: Settings,
+    recipient: str,
+    html_body: str,
+    text_body: str | None = None,
+) -> MIMEMultipart:
     message = MIMEMultipart("alternative")
     today_str = datetime.now(UTC).strftime("%B %d")
     message["Subject"] = f"\u2728 Your Daily Briefing - {today_str}"
     message["From"] = f"The Daily Bot <{settings.sender_email}>"
     message["To"] = recipient
-    message.attach(MIMEText(html_body, "html"))
+    if text_body:
+        message.attach(MIMEText(text_body, "plain", "utf-8"))
+    message.attach(MIMEText(html_body, "html", "utf-8"))
     return message
 
 
-def send_to_subscriber(settings: Settings, recipient: str, html_body: str) -> None:
+def _open_smtp(settings: Settings) -> smtplib.SMTP_SSL:
+    """Open and authenticate an SSL SMTP connection."""
+    context = ssl.create_default_context()
+    server = smtplib.SMTP_SSL(settings.smtp_host, settings.smtp_port, context=context)
+    conn = server.__enter__() if hasattr(server, "__enter__") else server
+    conn.login(settings.sender_email, settings.sender_password.get_secret_value())
+    return conn
+
+
+def send_to_subscriber(
+    settings: Settings,
+    recipient: str,
+    html_body: str,
+    text_body: str | None = None,
+) -> None:
     """Send the rendered HTML email to a single subscriber."""
-    message = _build_message(settings, recipient, html_body)
+    message = _build_message(settings, recipient, html_body, text_body)
     context = ssl.create_default_context()
 
     try:
         with smtplib.SMTP_SSL(settings.smtp_host, settings.smtp_port, context=context) as server:
-            server.login(settings.sender_email, settings.sender_password)
+            server.login(settings.sender_email, settings.sender_password.get_secret_value())
             server.sendmail(settings.sender_email, recipient, message.as_string())
         logger.info("Email sent to %s", recipient)
     except smtplib.SMTPAuthenticationError:
@@ -109,11 +170,82 @@ def send_to_subscriber(settings: Settings, recipient: str, html_body: str) -> No
         raise
 
 
+def _send_batch_sync(
+    settings: Settings,
+    batch: list[str],
+    html_body: str,
+    text_body: str,
+) -> list[tuple[str, bool, str | None]]:
+    """Send to all recipients in a batch reusing a single authenticated connection."""
+    results: list[tuple[str, bool, str | None]] = []
+    if not batch:
+        return results
+
+    try:
+        raw_server = smtplib.SMTP_SSL(
+            settings.smtp_host,
+            settings.smtp_port,
+            context=ssl.create_default_context(),
+        )
+        server = raw_server.__enter__() if hasattr(raw_server, "__enter__") else raw_server
+        server.login(settings.sender_email, settings.sender_password.get_secret_value())
+    except smtplib.SMTPAuthenticationError as auth_err:
+        logger.error("SMTP auth failed; check SENDER_PASSWORD: %s", auth_err)
+        for email in batch:
+            results.append((email, False, str(auth_err)))
+        raise
+
+    try:
+        for email in batch:
+            message = _build_message(settings, email, html_body, text_body)
+            sent = False
+            err_msg: str | None = None
+            try:
+                server.sendmail(settings.sender_email, email, message.as_string())
+                sent = True
+            except smtplib.SMTPServerDisconnected:
+                logger.warning("SMTP disconnected sending to %s; reconnecting", email)
+                try:
+                    raw_server = smtplib.SMTP_SSL(
+                        settings.smtp_host,
+                        settings.smtp_port,
+                        context=ssl.create_default_context(),
+                    )
+                    server = (
+                        raw_server.__enter__() if hasattr(raw_server, "__enter__") else raw_server
+                    )
+                    server.login(settings.sender_email, settings.sender_password.get_secret_value())
+                    server.sendmail(settings.sender_email, email, message.as_string())
+                    sent = True
+                except Exception as retry_exc:
+                    logger.error("Retry send failed for %s: %s", email, retry_exc)
+                    err_msg = str(retry_exc)
+            except Exception as exc:
+                logger.error("Failed to send to %s: %s", email, exc)
+                err_msg = str(exc)
+
+            if sent:
+                logger.info("Email sent to %s", email)
+                results.append((email, True, None))
+            else:
+                results.append((email, False, err_msg))
+    finally:
+        try:
+            if hasattr(raw_server, "__exit__"):
+                raw_server.__exit__(None, None, None)
+            else:
+                server.quit()
+        except Exception:
+            pass
+
+    return results
+
+
 def send_daily_digest(
     settings: Settings,
     summaries: list[Summary],
     subscribers: list[str],
-    on_result: Callable[[str, str, str | None], None] | None = None,
+    on_result: ResultCallback | None = None,
 ) -> tuple[int, int]:
     """Render once, then send to all subscribers in batches with delay.
 
@@ -127,6 +259,7 @@ def send_daily_digest(
         return 0, 0
 
     html_body = render_email_html(summaries)
+    text_body = render_email_text(summaries)
     logger.info(
         "Dispatching digest to %d subscribers in batches of %d",
         len(subscribers),
@@ -140,17 +273,26 @@ def send_daily_digest(
 
     for start in range(0, len(subscribers), batch_size):
         batch = subscribers[start : start + batch_size]
-        for email in batch:
-            try:
-                send_to_subscriber(settings, email, html_body)
-            except Exception as exc:
+        try:
+            results = _send_batch_sync(settings, batch, html_body, text_body)
+        except smtplib.SMTPAuthenticationError as auth_err:
+            for email in batch:
                 failed += 1
                 if on_result:
-                    on_result(email, "failed", str(exc))
-                continue
-            sent += 1
-            if on_result:
-                on_result(email, "sent", None)
+                    on_result(email, "failed", str(auth_err))
+            logger.critical("SMTP authentication failed; aborting remaining batches")
+            break
+
+        for email, ok, err in results:
+            if ok:
+                sent += 1
+                if on_result:
+                    on_result(email, "sent", None)
+            else:
+                failed += 1
+                if on_result:
+                    on_result(email, "failed", err)
+
         if start + batch_size < len(subscribers):
             time.sleep(delay)
 
@@ -162,19 +304,19 @@ async def send_daily_digest_async(
     settings: Settings,
     summaries: list[Summary],
     subscribers: list[str],
-    on_result: Callable[[str, str, str | None], None] | None = None,
+    on_result: ResultCallback | None = None,
 ) -> tuple[int, int]:
     """Async version of send_daily_digest.
 
-    Uses asyncio.to_thread to run blocking SMTP calls without blocking the
-    event loop, while still respecting batch boundaries and inter-batch
-    delay for rate limiting.
+    Uses a thread per batch to reuse a single SMTP connection, while
+    running async callbacks on the main event loop.
     """
     if not subscribers:
         logger.warning("No subscribers to send to; skipping dispatch")
         return 0, 0
 
     html_body = render_email_html(summaries)
+    text_body = render_email_text(summaries)
     logger.info(
         "Dispatching digest to %d subscribers in batches of %d (async)",
         len(subscribers),
@@ -188,24 +330,33 @@ async def send_daily_digest_async(
 
     for start in range(0, len(subscribers), batch_size):
         batch = subscribers[start : start + batch_size]
+        try:
+            results = await asyncio.to_thread(
+                _send_batch_sync, settings, batch, html_body, text_body
+            )
+        except smtplib.SMTPAuthenticationError as auth_err:
+            for email in batch:
+                failed += 1
+                if on_result:
+                    cb = on_result(email, "failed", str(auth_err))
+                    if inspect.isawaitable(cb):
+                        await cb
+            logger.critical("SMTP authentication failed; aborting remaining batches")
+            break
 
-        async def _send_one(email: str) -> tuple[str, bool, str | None]:
-            try:
-                await asyncio.to_thread(send_to_subscriber, settings, email, html_body)
-            except Exception as exc:
-                return email, False, str(exc)
-            return email, True, None
-
-        results = await asyncio.gather(*(_send_one(e) for e in batch))
         for email, ok, err in results:
             if ok:
                 sent += 1
                 if on_result:
-                    on_result(email, "sent", None)
+                    cb = on_result(email, "sent", None)
+                    if inspect.isawaitable(cb):
+                        await cb
             else:
                 failed += 1
                 if on_result:
-                    on_result(email, "failed", err)
+                    cb = on_result(email, "failed", err)
+                    if inspect.isawaitable(cb):
+                        await cb
 
         if start + batch_size < len(subscribers):
             await asyncio.sleep(delay)

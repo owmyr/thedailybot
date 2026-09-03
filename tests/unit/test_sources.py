@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import pytest
 
+from daily_bot.config import Settings
 from daily_bot.models import ScrapedArticle
 from daily_bot.sources import BBCSource, NewsSource, SourceRegistry, default_registry
-from daily_bot.sources.base import NewsSourceProtocol
 
 # ---------------- SourceRegistry tests ----------------
 
@@ -113,10 +113,10 @@ def test_bbc_source_custom_homepage():
     assert src.homepage_url == "https://www.bbc.com/sport"
 
 
-def test_bbc_source_satisfies_protocol():
-    """BBCSource should pass runtime protocol check."""
+def test_bbc_source_is_news_source():
+    """BBCSource should be an instance of NewsSource ABC."""
     src = BBCSource()
-    assert isinstance(src, NewsSourceProtocol)
+    assert isinstance(src, NewsSource)
 
 
 async def test_bbc_source_fetch_urls(bbc_homepage_html: str):
@@ -186,6 +186,15 @@ def test_default_registry_has_bbc():
 def test_default_registry_get_bbc():
     src = default_registry.get("bbc")
     assert isinstance(src, BBCSource)
+
+
+def test_registry_passes_configured_bbc_homepage(test_settings: Settings):
+    test_settings.bbc_news_url = "https://example.test/news"
+
+    src = default_registry.get("bbc", settings=test_settings)
+
+    assert isinstance(src, BBCSource)
+    assert src.homepage_url == "https://example.test/news"
 
 
 # ---------------- model source field tests ----------------

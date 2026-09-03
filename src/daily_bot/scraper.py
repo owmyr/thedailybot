@@ -26,11 +26,13 @@ logger = logging.getLogger(__name__)
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/91.0.4472.124 Safari/537.36"
+    "Chrome/126.0.0.0 Safari/537.36"
 )
 
+_RETRYABLE_HTTP_STATUS = frozenset({502, 503, 504})
 
-def _normalize_url(url: str | list | None) -> str | None:
+
+def normalize_url(url: str | list[str] | None) -> str | None:
     """Coerce a BeautifulSoup attribute into an absolute https URL string."""
     if not url:
         return None
@@ -47,17 +49,20 @@ def _normalize_url(url: str | list | None) -> str | None:
     return None
 
 
+_normalize_url = normalize_url
+
+
 def _extract_article_image(soup: BeautifulSoup) -> str | None:
     """Extract the main article image using prioritized strategies."""
     og_image = soup.find("meta", attrs={"property": "og:image"})
     if og_image:
-        url = _normalize_url(og_image.get("content"))
+        url = normalize_url(og_image.get("content"))
         if url:
             return url
 
     tw_image = soup.find("meta", attrs={"name": "twitter:image"})
     if tw_image:
-        url = _normalize_url(tw_image.get("content"))
+        url = normalize_url(tw_image.get("content"))
         if url:
             return url
 
@@ -77,11 +82,11 @@ def _extract_article_image(soup: BeautifulSoup) -> str | None:
             parts = str(srcset).split(",")
             if parts:
                 last_entry = parts[-1].strip().split(" ")[0]
-                url = _normalize_url(last_entry)
+                url = normalize_url(last_entry)
                 if url:
                     return url
 
-        url = _normalize_url(img.get("src"))
+        url = normalize_url(img.get("src"))
         if url:
             return url
 
@@ -137,14 +142,15 @@ def _extract_section(soup: BeautifulSoup) -> str:
     metadata is found.
 
     The result is the raw section name as it appears in the page (e.g.
-    ``"World"``, ``"UK Politics"``). The summarizer normalizes it to a
-    ``VALID_CATEGORIES`` value via :func:`_normalize_section`.
+    ``"World"``, ``"UK Politics"``). The summarizer maps it to a
+    ``VALID_CATEGORIES`` value via ``classify_article``.
     """
     for selector, attr in _SECTION_META_SELECTORS:
         tag = soup.select_one(selector)
         if not tag:
             continue
-        value = (tag.get(attr) or "").strip()
+        raw_value = tag.get(attr)
+        value = str(raw_value or "").strip()
         if value:
             return value
 
@@ -201,14 +207,38 @@ def _build_client(settings: Settings) -> httpx.AsyncClient:
     )
 
 
+async def _get_with_retries(
+    client: httpx.AsyncClient,
+    url: str,
+    retries: int = 2,
+) -> httpx.Response:
+    """Get a URL, retrying transient transport and gateway failures."""
+    for attempt in range(retries + 1):
+        try:
+            response = await client.get(url)
+            if response.status_code in _RETRYABLE_HTTP_STATUS and attempt < retries:
+                await asyncio.sleep(2**attempt)
+                continue
+            response.raise_for_status()
+            return response
+        except httpx.TransportError:
+            if attempt >= retries:
+                raise
+            await asyncio.sleep(2**attempt)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in _RETRYABLE_HTTP_STATUS or attempt >= retries:
+                raise
+            await asyncio.sleep(2**attempt)
+    raise RuntimeError("HTTP retry loop exhausted")
+
+
 async def get_top_story_urls_async(
     client: httpx.AsyncClient, homepage_url: str, limit: int
 ) -> list[str]:
     """Fetch the BBC News homepage and return top story article URLs."""
     logger.info("Fetching top stories from %s", homepage_url)
     try:
-        response = await client.get(homepage_url)
-        response.raise_for_status()
+        response = await _get_with_retries(client, homepage_url)
     except httpx.HTTPError as exc:
         logger.error("Could not retrieve %s: %s", homepage_url, exc)
         return []
@@ -245,8 +275,7 @@ async def scrape_article_content_async(
 ) -> ScrapedArticle | None:
     """Scrape a single article and return a ScrapedArticle, or None on failure."""
     try:
-        response = await client.get(url)
-        response.raise_for_status()
+        response = await _get_with_retries(client, url)
     except httpx.HTTPError as exc:
         logger.error("Network error scraping %s: %s", url, exc)
         return None
@@ -270,23 +299,3 @@ async def scrape_article_content_async(
         image_url=image_url,
         section=section,
     )
-
-
-async def scrape_many(
-    settings: Settings,
-    urls: list[str],
-    semaphore: asyncio.Semaphore,
-) -> list[ScrapedArticle]:
-    """Scrape many URLs concurrently, bounded by the semaphore.
-
-    Returns a list of successfully scraped articles (failures are logged and skipped).
-    Order is not preserved — call sites that care should re-sort by url if needed.
-    """
-    async with _build_client(settings) as client:
-
-        async def _one(url: str) -> ScrapedArticle | None:
-            async with semaphore:
-                return await scrape_article_content_async(client, url)
-
-        results = await asyncio.gather(*(_one(url) for url in urls), return_exceptions=False)
-    return [r for r in results if r is not None]

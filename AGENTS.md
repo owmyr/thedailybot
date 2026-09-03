@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-**Daily Bot** is an async Python pipeline that scrapes news from configurable sources (BBC News in English, G1 in Portuguese), summarizes articles with Google Gemini (and optionally Groq for English sources), and emails tailored digests to Firestore-managed subscribers based on their per-subscriber source preferences. Runs daily via GitHub Actions cron at 09:00 UTC.
+**Daily Bot** is an async Python pipeline that scrapes news from configurable sources (BBC News in English, G1 in Portuguese), summarizes articles with Google Gemini (and optionally Groq for English sources), and emails tailored digests to Firestore-managed subscribers based on their per-subscriber source preferences. Runs daily via GitHub Actions cron at 13:00 UTC.
 
 - **Package**: `daily-bot` v2.0.0
 - **Python**: 3.12 (3.11+ required)
@@ -21,7 +21,7 @@ python -m daily_bot --to EMAIL   # Send the digest to EMAIL only (must be a subs
 python -m daily_bot --retry-failed   # Re-summarize only failed articles from today
 python -m daily_bot --help       # Print usage and exit
 python scripts/rederive_categories.py   # Re-derive categories for today's summaries
-pytest                           # Run all 255 tests
+pytest                           # Run all 275 tests
 pytest --cov=daily_bot           # Tests with coverage
 pytest tests/unit/               # Unit tests only
 pytest tests/integration/        # Integration tests only

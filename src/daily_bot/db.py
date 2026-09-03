@@ -10,7 +10,8 @@ from __future__ import annotations
 import json
 import logging
 import os
-from typing import TYPE_CHECKING
+import threading
+from typing import TYPE_CHECKING, Any
 
 from .models import Subscriber
 
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _db: Client | None = None
+_summary_write_lock = threading.Lock()
 
 
 def _load_firebase_credentials() -> str:
@@ -77,12 +79,19 @@ def get_db() -> Client:
 
 
 def reset_db() -> None:
-    """Reset the cached client. Useful for tests."""
+    """Reset the cached client and delete the Firebase app, if initialized."""
     global _db
     _db = None
+    try:
+        import firebase_admin
+
+        firebase_admin.delete_app(firebase_admin.get_app())
+    except (ImportError, ValueError):
+        # No app exists in a fresh process or isolated unit test.
+        pass
 
 
-def get_existing_summaries(date_str: str) -> list[dict]:
+def get_existing_summaries(date_str: str) -> list[dict[str, Any]]:
     """Return summaries already stored for the given date, or [] if none."""
     db = get_db()
     doc = db.collection("dailySummaries").document(date_str).get()
@@ -92,16 +101,49 @@ def get_existing_summaries(date_str: str) -> list[dict]:
     return list(data.get("articles", []))
 
 
-def save_summaries(date_str: str, summaries: list[dict]) -> None:
+def save_summaries(date_str: str, summaries: list[dict[str, Any]]) -> None:
     """Persist the day's summaries to Firestore."""
     db = get_db()
     db.collection("dailySummaries").document(date_str).set(
         {
             "date": date_str,
             "articles": summaries,
-        }
+        },
+        merge=True,
     )
     logger.info("Saved %d summaries to Firestore for %s", len(summaries), date_str)
+
+
+def append_summary_transactional(date_str: str, summary: dict[str, Any]) -> None:
+    """Append one summary without losing concurrent writes.
+
+    Production Firestore uses a transaction so multiple workers can safely
+    append to the day's document. Lightweight test doubles that do not expose
+    ``transaction()`` use a process-local lock as a compatibility fallback.
+    """
+    db = get_db()
+    doc_ref = db.collection("dailySummaries").document(date_str)
+
+    if not hasattr(db, "transaction"):
+        with _summary_write_lock:
+            existing = doc_ref.get()
+            data = existing.to_dict() if existing.exists else {}
+            articles = list(data.get("articles", []))
+            articles.append(summary)
+            doc_ref.set({"date": date_str, "articles": articles})
+        return
+
+    from google.cloud.firestore_v1 import transactional
+
+    @transactional
+    def _append(transaction: Any) -> None:
+        snapshot = doc_ref.get(transaction=transaction)
+        data = snapshot.to_dict() if snapshot.exists else {}
+        articles = list(data.get("articles", []))
+        articles.append(summary)
+        transaction.set(doc_ref, {"date": date_str, "articles": articles})
+
+    _append(db.transaction())
 
 
 def get_all_subscriber_emails() -> list[str]:
@@ -141,7 +183,7 @@ def get_all_subscribers() -> list[Subscriber]:
             Subscriber(
                 email=str(email),
                 sources=[str(s) for s in sources],
-                subscribed_at=data.get("subscribed_at"),
+                subscribed_at=data.get("subscribedAt") or data.get("subscribed_at"),
                 country=data.get("country"),
                 city=data.get("city"),
                 timezone=data.get("timezone"),

@@ -352,7 +352,7 @@ async def test_to_flag_sends_to_one_subscriber_only(
     with patch("daily_bot.db.get_db", return_value=firestore):
         with patch("daily_bot.__main__.AsyncGeminiClient", return_value=fake_gemini):
             with patch("daily_bot.emailer.smtplib.SMTP_SSL", FakeSMTP):
-                await pipeline.run_async(test_settings, to="bob@x.com")
+                await pipeline.run_async(test_settings, to="BOB@X.COM")
 
     # Only bob should have been emailed, not alice or carol.
     assert len(smtp_calls) == 1
@@ -719,6 +719,6 @@ def test_help_flag_prints_usage_and_exits():
             f"{flag} should exit 0, got {result.returncode}: "
             f"stdout={result.stdout!r} stderr={result.stderr!r}"
         )
-        assert "Usage:" in result.stdout
+        assert "usage:" in result.stdout.lower()
         assert "--dry-run" in result.stdout
         assert "--retry-failed" in result.stdout

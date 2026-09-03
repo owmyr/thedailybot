@@ -6,36 +6,38 @@ A NewsSource is anything that can:
   - Scrape a single article from one of those URLs
 
 Implementations subclass NewsSource and override the abstract methods.
-The Protocol is provided so duck-typed objects (with the right methods) work too.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
 from ..models import ScrapedArticle
 
+if TYPE_CHECKING:
+    from ..config import Settings
+
 
 class NewsSource(ABC):
-    """Abstract base class for all news sources.
-
-    Concrete subclasses must implement `name`, `fetch_urls`, and
-    `scrape_article`. The `__init__` may accept configuration kwargs
-    (e.g. homepage URL) but should have safe defaults.
-    """
+    """Abstract base class for news scrapers."""
 
     @property
     @abstractmethod
     def name(self) -> str:
-        """Stable identifier for this source (e.g. 'bbc', 'guardian')."""
+        """The source's stable identifier (e.g. 'bbc', 'g1')."""
         ...
 
     @property
     def language(self) -> str:
-        """Output language for summaries from this source. Override in subclasses."""
+        """The primary language of the source articles as an IETF tag.
+
+        Defaults to ``"en"``. Sources serving content in other languages
+        (e.g. ``"pt-BR"`` for G1) should override this property so the
+        summarization layer generates summaries in the matching language.
+        """
         return "en"
 
     @abstractmethod
@@ -47,22 +49,6 @@ class NewsSource(ABC):
     async def scrape_article(self, client: httpx.AsyncClient, url: str) -> ScrapedArticle | None:
         """Scrape a single article. Return None on failure."""
         ...
-
-
-@runtime_checkable
-class NewsSourceProtocol(Protocol):
-    """Duck-typed protocol version of NewsSource.
-
-    Useful for type-checking when a callable is passed as a source.
-    """
-
-    name: str
-
-    async def fetch_urls(self, client: httpx.AsyncClient, limit: int) -> list[str]: ...
-
-    async def scrape_article(
-        self, client: httpx.AsyncClient, url: str
-    ) -> ScrapedArticle | None: ...
 
 
 class SourceRegistry:
@@ -91,14 +77,21 @@ class SourceRegistry:
         """Remove a source from the registry."""
         self._sources.pop(name, None)
 
-    def get(self, name: str) -> NewsSource:
+    def get(self, name: str, settings: Settings | None = None) -> NewsSource:
         """Instantiate and return the source registered under `name`.
 
         Raises KeyError if the name is not registered.
         """
         if name not in self._sources:
             raise KeyError(f"Unknown news source: '{name}'. Available: {sorted(self._sources)}")
-        return self._sources[name]()
+        source_class = self._sources[name]
+        if settings is not None:
+            import inspect
+
+            if "settings" in inspect.signature(source_class).parameters:
+                source_factory: Any = source_class
+                return cast(NewsSource, source_factory(settings=settings))
+        return source_class()
 
     def names(self) -> list[str]:
         """Return a sorted list of registered source names."""

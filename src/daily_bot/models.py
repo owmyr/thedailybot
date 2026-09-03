@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -30,6 +30,8 @@ VALID_CATEGORIES: set[str] = {
     "europe",
     "other",
 }
+
+FAILED_PLACEHOLDER = "Summary generation failed."
 
 
 class ScrapedArticle(BaseModel):
@@ -103,13 +105,3 @@ class Subscriber(BaseModel):
         default=None,
         description="Approximate longitude from IP geolocation.",
     )
-
-
-class EmailSendResult(BaseModel):
-    """Result of sending the daily digest to one subscriber."""
-
-    email: str
-    date: str
-    status: Literal["sent", "failed"]
-    error: str | None = None
-    sent_at: datetime = Field(default_factory=lambda: datetime.now(UTC))

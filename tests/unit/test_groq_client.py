@@ -82,6 +82,7 @@ def test_construct_requires_groq_api_key():
         firebase_credentials="{}",
         sender_email="a@b.c",
         sender_password="password",
+        google_api_key="test-google-key",
     )
     with pytest.raises(ValueError, match="groq_api_key is required"):
         AsyncGroqClient(settings)

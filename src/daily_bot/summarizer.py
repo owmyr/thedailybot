@@ -21,7 +21,8 @@ from google.genai import errors as _genai_errors
 
 from .config import Settings
 from .llm_client import LLMClient
-from .models import VALID_CATEGORIES, Summary
+from .llm_client import generate_many as _generate_many
+from .models import FAILED_PLACEHOLDER, Summary
 
 logger = logging.getLogger(__name__)
 
@@ -94,12 +95,14 @@ class AsyncGeminiClient:
     """
 
     def __init__(self, settings: Settings) -> None:
-        self._client = _genai.Client(api_key=settings.google_api_key)
+        self._client = _genai.Client(api_key=settings.google_api_key.get_secret_value())
         self._model = settings.gemini_model
         self._retries = settings.gemini_retries
         self._min_interval = settings.gemini_min_call_interval_seconds
         self._quota_exhausted_at: float | None = None
         self._last_call_at: float | None = None
+        self._throttle_lock = asyncio.Lock()
+        self._quota_lock = asyncio.Lock()
 
     @property
     def quota_exhausted(self) -> bool:
@@ -131,12 +134,15 @@ class AsyncGeminiClient:
         enforces a hard minimum spacing so a fast response can't sneak
         the next request into the same per-minute bucket.
         """
-        if self._min_interval <= 0 or self._last_call_at is None:
+        if self._min_interval <= 0:
             return
-        elapsed = time.monotonic() - self._last_call_at
-        wait = self._min_interval - elapsed
-        if wait > 0:
-            await asyncio.sleep(wait)
+        async with self._throttle_lock:
+            if self._last_call_at is not None:
+                elapsed = time.monotonic() - self._last_call_at
+                wait = self._min_interval - elapsed
+                if wait > 0:
+                    await asyncio.sleep(wait)
+            self._last_call_at = time.monotonic()
 
     async def generate(self, prompt: str) -> str | None:
         """Generate text from a prompt with retries. Returns None on failure.
@@ -152,8 +158,9 @@ class AsyncGeminiClient:
         the rest of the run. A genuine daily-exhaustion run will keep
         re-latching and is best recovered via ``--retry-failed``.
         """
-        if self.quota_exhausted:
-            return None
+        async with self._quota_lock:
+            if self.quota_exhausted:
+                return None
         for attempt in range(1, self._retries + 1):
             await self._throttle()
             try:
@@ -164,7 +171,7 @@ class AsyncGeminiClient:
                 self._last_call_at = time.monotonic()
                 text = getattr(response, "text", None)
                 if text:
-                    return text.strip()
+                    return str(text).strip()
                 logger.warning("Gemini returned no text (attempt %d)", attempt)
                 return None
             except _genai_errors.APIError as exc:
@@ -199,8 +206,9 @@ class AsyncGeminiClient:
                     # with a timestamp. The latch auto-clears after
                     # _RETRY_DELAY_CAP_SECONDS, so a per-minute burst
                     # doesn't poison the entire run.
-                    self._quota_exhausted_at = time.monotonic()
-                    self._last_call_at = time.monotonic()
+                    async with self._quota_lock:
+                        self._quota_exhausted_at = time.monotonic()
+                        self._last_call_at = time.monotonic()
                     logger.error(
                         "Gemini quota exhausted (attempt %d/%d, code=%s, status=%s): %s. "
                         "Calls will short-circuit for the next %ss. "
@@ -236,16 +244,13 @@ class AsyncGeminiClient:
 
     async def generate_many(self, prompts: list[str], concurrency: int) -> list[str | None]:
         """Generate text for multiple prompts concurrently, bounded by `concurrency`."""
-        semaphore = asyncio.Semaphore(concurrency)
-
-        async def _one(prompt: str) -> str | None:
-            async with semaphore:
-                return await self.generate(prompt)
-
-        return await asyncio.gather(*(_one(p) for p in prompts))
+        return await _generate_many(self, prompts, concurrency)
 
 
-def clean_article_text(text: str) -> str:
+def clean_article_text(
+    text: str,
+    boilerplate: tuple[str, ...] | list[str] | None = None,
+) -> str:
     """Remove junk, timestamps, boilerplate, duplicates."""
     lines = text.split("\n")
     cleaned: list[str] = []
@@ -256,7 +261,7 @@ def clean_article_text(text: str) -> str:
             continue
         if re.match(r"^\d{1,2}:\d{2}(\s*(GMT|BST))?$", ln):
             continue
-        if "Follow BBC" in ln or "Related Topics" in ln:
+        if boilerplate and any(b in ln for b in boilerplate):
             continue
         cleaned.append(ln)
 
@@ -284,9 +289,9 @@ def _language_prefix(language: str) -> str:
 def _build_chunk_prompt(idx: int, chunk: str, language: str = "en") -> str:
     prefix = _language_prefix(language)
     return f"""
-{prefix}You are a professional BBC-style news summarizer.
+{prefix}You are a professional news summarizer.
 
-Summarize the following portion of a BBC News article
+Summarize the following portion of the provided article
 in a neutral, objective newsroom tone in about 80-120 words.
 
 PORTION {idx}:
@@ -297,9 +302,9 @@ PORTION {idx}:
 def _build_final_prompt(title: str, combined: str, language: str = "en") -> str:
     prefix = _language_prefix(language)
     return f"""
-{prefix}You are a professional BBC-style news summarizer.
+{prefix}You are a professional news summarizer.
 
-You are given several partial summaries of a BBC News article.
+You are given several partial summaries of the provided article.
 Using them, write a single coherent summary of the entire article
 in about 120-180 words, in a neutral, factual, newsroom tone.
 
@@ -316,9 +321,9 @@ Return only the final summary text, with no headings or bullet points.
 def _build_fallback_prompt(title: str, cleaned: str, language: str = "en") -> str:
     prefix = _language_prefix(language)
     return f"""
-{prefix}You are a professional BBC-style news summarizer.
+{prefix}You are a professional news summarizer.
 
-Summarize the following BBC News article in a neutral, objective newsroom tone
+Summarize the following news article in a neutral, objective newsroom tone
 in about 120-180 words. Focus on key facts, context, and major developments.
 Avoid commentary, opinion, or meta text.
 
@@ -328,26 +333,6 @@ TITLE:
 ARTICLE:
 {cleaned}
 """
-
-
-def _build_category_prompt(title: str, summary_text: str) -> str:
-    return f"""
-Classify this BBC News article into one of:
-politics, world, business, tech, science, health, uk, europe, other.
-
-Title: {title}
-Summary: {summary_text}
-
-Return ONLY the single category word.
-"""
-
-
-def _validate_category(raw: str | None) -> str:
-    """Return the first valid category word, or 'other' if invalid/missing."""
-    if not raw:
-        return "other"
-    first = raw.strip().split()[0].lower()
-    return first if first in VALID_CATEGORIES else "other"
 
 
 # URL substrings → category. Order matters: first match wins. More specific
@@ -600,6 +585,7 @@ async def summarize_article(
     language: str = "en",
     url: str = "",
     section: str = "",
+    boilerplate: tuple[str, ...] | list[str] | None = None,
 ) -> Summary:
     """Summarize an article using chunk-merge strategy with a fallback path.
 
@@ -611,7 +597,7 @@ async def summarize_article(
     section + title keyword matching) so the pipeline does not spend an
     API call on a cosmetic label.
     """
-    cleaned = clean_article_text(article_text or "")
+    cleaned = clean_article_text(article_text or "", boilerplate=boilerplate)
     if len(cleaned.split()) < settings.summary_min_words:
         cleaned += "\n(Note: Article text is short; summary may be limited.)"
 
@@ -624,7 +610,7 @@ async def summarize_article(
         # don't send Gemini a prompt asking it to summarize a meta-note.
         return Summary(
             title=title,
-            summary="Summary generation failed.",
+            summary=FAILED_PLACEHOLDER,
             category=classify_article(title=title, url=url, section=section),
         )
 
@@ -632,7 +618,7 @@ async def summarize_article(
         # Short article: one call, no merge step. Saves an API call
         # compared to the previous "chunk then merge" path.
         fallback = await client.generate(_build_fallback_prompt(title, cleaned, language))
-        summary_text = fallback or "Summary generation failed."
+        summary_text = fallback or FAILED_PLACEHOLDER
     else:
         # Long article: chunk → merge. Chunks are summarized concurrently
         # (bounded by summarize_concurrency).
@@ -642,11 +628,11 @@ async def summarize_article(
         if not partial_summaries:
             # Chunking returned no usable partials; fall back to a single call.
             fallback = await client.generate(_build_fallback_prompt(title, cleaned, language))
-            summary_text = fallback or "Summary generation failed."
+            summary_text = fallback or FAILED_PLACEHOLDER
         else:
             combined = "\n\n".join(partial_summaries)
             final = await client.generate(_build_final_prompt(title, combined, language))
-            summary_text = final or "Summary generation failed."
+            summary_text = final or FAILED_PLACEHOLDER
 
     category = classify_article(title=title, url=url, section=section)
 

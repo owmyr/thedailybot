@@ -9,11 +9,8 @@ from daily_bot.config import Settings, load_settings
 from daily_bot.models import VALID_CATEGORIES, ScrapedArticle, Subscriber, Summary
 
 
-def test_settings_google_api_key_optional(monkeypatch: pytest.MonkeyPatch, tmp_path):
-    # GOOGLE_API_KEY is now optional: with the Groq fallback path, a
-    # user can run the pipeline using only Groq. Other required
-    # fields (firebase_credentials, sender_email, sender_password) are
-    # still enforced.
+def test_settings_require_at_least_one_api_key(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    # The pipeline cannot produce a digest without at least one provider.
     for var in (
         "GOOGLE_API_KEY",
         "GROQ_API_KEY",
@@ -26,14 +23,12 @@ def test_settings_google_api_key_optional(monkeypatch: pytest.MonkeyPatch, tmp_p
     class NoEnvSettings(Settings):
         model_config = {"env_file": None, "extra": "ignore"}
 
-    # No ValidationError: GOOGLE_API_KEY and GROQ_API_KEY are both optional.
-    settings = NoEnvSettings(  # type: ignore[call-arg]
-        firebase_credentials="{}",
-        sender_email="a@b.c",
-        sender_password="password",
-    )
-    assert settings.google_api_key == ""
-    assert settings.groq_api_key == ""
+    with pytest.raises(ValidationError, match="At least one"):
+        NoEnvSettings(  # type: ignore[call-arg]
+            firebase_credentials="{}",
+            sender_email="a@b.c",
+            sender_password="password",
+        )
 
 
 def test_settings_groq_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path):
@@ -49,6 +44,7 @@ def test_settings_groq_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path):
         firebase_credentials="{}",
         sender_email="a@b.c",
         sender_password="password",
+        groq_api_key="test-groq-key",
     )
     assert settings.groq_model == "llama-3.3-70b-versatile"
     assert settings.groq_retries == 3
@@ -124,9 +120,35 @@ def test_settings_override_from_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("LOG_LEVEL", "DEBUG")
 
     s = load_settings()
-    assert s.google_api_key == "env-key"
+    assert s.google_api_key.get_secret_value() == "env-key"
     assert s.article_limit == 20
     assert s.log_level == "DEBUG"
+
+
+def test_settings_repr_redacts_secrets(test_settings: Settings):
+    rendered = repr(test_settings)
+    assert "password1234" not in rendered
+    assert "service_account" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("article_limit", 0),
+        ("email_batch_size", 0),
+        ("scrape_concurrency", 0),
+        ("summarize_concurrency", 0),
+        ("http_timeout_seconds", 0),
+        ("http_max_connections", 0),
+        ("chunk_max_words", 40),
+        ("log_level", "VERBOSE"),
+    ],
+)
+def test_settings_reject_invalid_runtime_values(test_settings: Settings, field: str, value):
+    data = test_settings.model_dump()
+    data[field] = value
+    with pytest.raises(ValidationError):
+        type(test_settings)(**data)
 
 
 def test_summary_model_validates():

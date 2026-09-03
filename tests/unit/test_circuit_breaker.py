@@ -22,6 +22,11 @@ def test_threshold_must_be_positive():
         CircuitBreaker(threshold=0, cooldown_seconds=1.0)
 
 
+def test_cooldown_must_not_be_negative():
+    with pytest.raises(ValueError, match="cooldown"):
+        CircuitBreaker(threshold=1, cooldown_seconds=-1.0)
+
+
 def test_opens_at_threshold():
     """After `threshold` consecutive failures the breaker should open."""
     cb = CircuitBreaker(threshold=3, cooldown_seconds=1.0)
@@ -80,6 +85,31 @@ async def test_success_in_half_open_closes_circuit():
     assert cb.state is State.HALF_OPEN
     cb.record_success()
     assert cb.state is State.CLOSED
+
+
+async def test_half_open_allows_only_one_probe():
+    cb = CircuitBreaker(threshold=1, cooldown_seconds=0.01)
+    cb.record_failure()
+    await asyncio.sleep(0.02)
+
+    results = await asyncio.gather(
+        asyncio.to_thread(cb.allow),
+        asyncio.to_thread(cb.allow),
+    )
+
+    assert results.count(True) == 1
+    assert results.count(False) == 1
+
+
+async def test_half_open_failure_reopens_circuit():
+    cb = CircuitBreaker(threshold=1, cooldown_seconds=0.01)
+    cb.record_failure()
+    await asyncio.sleep(0.02)
+    assert cb.allow() is True
+
+    cb.record_failure()
+
+    assert cb.state is State.OPEN
 
 
 def test_manual_reset():

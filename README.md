@@ -2,7 +2,7 @@
 
 A fully automated service that scrapes top stories from multiple news sources (BBC News and G1), uses Google's Gemini AI to generate concise summaries in the source's native language, and emails a daily digest to subscribers. Each subscriber can choose which sources they want in their digest. The project features a public-facing subscription website and is deployed on serverless infrastructure.
 
-![GitHub Actions Workflow Status](https://github.com/owmyr/NewsSummary/actions/workflows/daily-summary.yml/badge.svg)
+![CI](https://github.com/owmyr/NewsSummary/actions/workflows/ci.yml/badge.svg)
 
 ---
 
@@ -35,7 +35,7 @@ Pick one, or both — your choice.
 
 - **Secure & Scalable Backend** — Firebase Hosting, Cloud Functions, and Firestore for subscriber management. Gmail SMTP for delivery with batch+delay to respect rate limits.
 
-- **Fully Automated** — "Set it and forget it" daily workflow managed by GitHub Actions at 09:00 UTC.
+- **Fully Automated** — "Set it and forget it" daily workflow managed by GitHub Actions at 13:00 UTC.
 
 ---
 
@@ -83,7 +83,7 @@ No orchestrator changes needed.
 
 ## 🏗️ Architecture
 
-The pipeline runs daily at 09:00 UTC via GitHub Actions:
+The pipeline runs daily at 13:00 UTC via GitHub Actions:
 
 1. **Load settings** & record health-check start
 2. **For each configured source** (`SOURCES=bbc,g1`):
@@ -140,7 +140,7 @@ python -m daily_bot
 ### Run tests
 
 ```bash
-pytest                              # All 150 tests
+pytest                              # All 275 tests
 pytest --cov=daily_bot              # With coverage (82% currently)
 pytest tests/unit/                  # Unit tests only
 pytest tests/integration/           # Integration tests only
@@ -158,7 +158,7 @@ firebase deploy --only functions
 firebase deploy --only hosting
 ```
 
-The GitHub Actions workflow (`.github/workflows/daily-summary.yml`) runs tests then the pipeline on every cron trigger or manual dispatch.
+The CI workflow runs checks on pushes and pull requests. The daily workflow runs the production pipeline on its cron trigger or manual dispatch.
 
 ---
 
@@ -210,10 +210,10 @@ AGENTS.md                    # Project guide for AI agents / contributors
 ## 📊 Project Status
 
 - **Version**: 2.0.0
-- **Test coverage**: 82% (150 tests)
+- **Test coverage**: 82% (275 tests)
 - **Lint status**: 0 issues (ruff)
 - **Active sources**: BBC News, G1
-- **Cron schedule**: Daily at 09:00 UTC
+- **Cron schedule**: Daily at 13:00 UTC
 
 ---
 

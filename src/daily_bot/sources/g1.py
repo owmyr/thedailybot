@@ -8,13 +8,18 @@ the homepage exposes them via ``a.feed-post-link`` anchors.
 from __future__ import annotations
 
 import logging
+from typing import TYPE_CHECKING
 from urllib.parse import urljoin
 
 import httpx
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
 from ..models import ScrapedArticle
+from ..scraper import _get_with_retries, normalize_url
 from .base import NewsSource
+
+if TYPE_CHECKING:
+    from ..config import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -23,22 +28,7 @@ _TITLE_SELECTORS = ("h1", ".content-head__title")
 _BODY_SELECTORS = ("article p", "main p", ".mc-article-body p")
 _IMAGE_SELECTORS = ("article img", "main img")
 
-
-def _normalize_url(url: str | list | None) -> str | None:
-    """Coerce a BeautifulSoup attribute into an absolute https URL string."""
-    if not url:
-        return None
-    if isinstance(url, list):
-        if not url:
-            return None
-        url = url[0]
-
-    url_str = str(url).strip()
-    if url_str.startswith("//"):
-        return "https:" + url_str
-    if url_str.startswith(("http://", "https://")):
-        return url_str
-    return None
+_normalize_url = normalize_url
 
 
 def _extract_article_text(soup: BeautifulSoup) -> str:
@@ -75,8 +65,13 @@ class G1Source(NewsSource):
 
     DEFAULT_HOMEPAGE = "https://g1.globo.com"
 
-    def __init__(self, homepage_url: str | None = None) -> None:
-        self._homepage_url = homepage_url or self.DEFAULT_HOMEPAGE
+    def __init__(
+        self,
+        homepage_url: str | None = None,
+        settings: Settings | None = None,
+    ) -> None:
+        configured_url = settings.g1_homepage_url if settings is not None else None
+        self._homepage_url = homepage_url or configured_url or self.DEFAULT_HOMEPAGE
 
     @property
     def name(self) -> str:
@@ -94,8 +89,7 @@ class G1Source(NewsSource):
         """Return up to ``limit`` unique G1 article URLs from the homepage."""
         logger.info("Fetching G1 top stories from %s", self._homepage_url)
         try:
-            response = await client.get(self._homepage_url)
-            response.raise_for_status()
+            response = await _get_with_retries(client, self._homepage_url)
         except httpx.HTTPError as exc:
             logger.error("Could not retrieve %s: %s", self._homepage_url, exc)
             return []
@@ -130,8 +124,7 @@ class G1Source(NewsSource):
     async def scrape_article(self, client: httpx.AsyncClient, url: str) -> ScrapedArticle | None:
         """Scrape a single G1 article and return a ``ScrapedArticle`` or ``None``."""
         try:
-            response = await client.get(url)
-            response.raise_for_status()
+            response = await _get_with_retries(client, url)
         except httpx.HTTPError as exc:
             logger.error("Network error scraping %s: %s", url, exc)
             return None
@@ -141,7 +134,7 @@ class G1Source(NewsSource):
 
         soup = BeautifulSoup(response.content, "html.parser")
 
-        title_tag: BeautifulSoup | None = None
+        title_tag: Tag | None = None
         for selector in _TITLE_SELECTORS:
             title_tag = soup.select_one(selector)
             if title_tag:

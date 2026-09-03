@@ -5,7 +5,7 @@ Uses Pydantic BaseSettings for validation and type safety.
 
 from __future__ import annotations
 
-from pydantic import Field
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,15 +18,15 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    google_api_key: str = Field(
-        default="", description="Google Gemini API key (empty = don't use Gemini)"
+    google_api_key: SecretStr = Field(
+        default=SecretStr(""), description="Google Gemini API key (empty = don't use Gemini)"
     )
 
-    groq_api_key: str = Field(
-        default="",
+    groq_api_key: SecretStr = Field(
+        default=SecretStr(""),
         description=(
             "Groq API key. When set, English sources are summarized via Groq "
-            "(Llama 3.1 70B) instead of Gemini. Empty = use Gemini for everything."
+            "(Llama 3.3 70B) instead of Gemini. Empty = use Gemini for everything."
         ),
     )
     groq_model: str = Field(
@@ -38,13 +38,13 @@ class Settings(BaseSettings):
         description="Groq API retry attempts. The free tier is generous (30 req/min) so 3 is usually enough.",
     )
 
-    firebase_credentials: str = Field(
+    firebase_credentials: SecretStr = Field(
         ...,
         description="Full JSON service account as a string",
     )
 
     sender_email: str = Field(..., description="Sender email address")
-    sender_password: str = Field(..., description="Sender email app password")
+    sender_password: SecretStr = Field(..., description="Sender email app password")
 
     smtp_host: str = Field(default="smtp.gmail.com", description="SMTP server host")
     smtp_port: int = Field(default=465, description="SMTP server port")
@@ -81,7 +81,7 @@ class Settings(BaseSettings):
     summary_min_words: int = Field(default=40, description="Min words to attempt summary")
 
     email_batch_size: int = Field(default=50, description="Subscribers per SMTP batch")
-    email_batch_delay_seconds: int = Field(default=2, description="Delay between batches")
+    email_batch_delay_seconds: float = Field(default=2.0, description="Delay between batches")
 
     scrape_concurrency: int = Field(default=5, description="Max concurrent article scrapes")
     summarize_concurrency: int = Field(
@@ -98,11 +98,34 @@ class Settings(BaseSettings):
         default=30.0, description="Cooldown after circuit trips"
     )
 
-    health_doc_id: str = Field(default="last_run", description="Firestore doc id for health check")
-
     log_level: str = Field(default="INFO", description="Logging level")
+
+    @model_validator(mode="after")
+    def validate_runtime_settings(self) -> Settings:
+        """Reject configurations that cannot run the pipeline safely."""
+        if not (self.google_api_key.get_secret_value() or self.groq_api_key.get_secret_value()):
+            raise ValueError("At least one of GOOGLE_API_KEY or GROQ_API_KEY must be set")
+        if self.article_limit < 1 or self.article_limit > 100:
+            raise ValueError("article_limit must be between 1 and 100")
+        if self.gemini_retries < 1 or self.groq_retries < 1:
+            raise ValueError("LLM retry counts must be at least 1")
+        if self.chunk_max_words <= 0 or self.summary_min_words < 0:
+            raise ValueError("summary word limits must be non-negative and non-zero")
+        if self.chunk_max_words <= self.summary_min_words:
+            raise ValueError("chunk_max_words must be greater than summary_min_words")
+        if self.email_batch_size < 1:
+            raise ValueError("email_batch_size must be at least 1")
+        if self.scrape_concurrency < 1 or self.summarize_concurrency < 1:
+            raise ValueError("concurrency values must be at least 1")
+        if self.http_timeout_seconds <= 0 or self.http_max_connections < 1:
+            raise ValueError("HTTP timeout and connection limits must be positive")
+        if self.circuit_breaker_threshold < 1 or self.circuit_breaker_cooldown_seconds < 0:
+            raise ValueError("circuit breaker values are invalid")
+        if self.log_level.upper() not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ValueError("log_level must be a standard logging level")
+        return self
 
 
 def load_settings() -> Settings:
     """Load settings from environment, with clear error on missing required vars."""
-    return Settings()
+    return Settings()  # type: ignore[call-arg]

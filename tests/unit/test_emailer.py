@@ -66,11 +66,23 @@ def test_render_escapes_ampersand_and_angle_in_text(sample_summaries: list[Summa
 
 
 def test_render_escapes_double_quotes_in_text(sample_summaries: list[Summary]):
-    """Double-quoted text content should be escaped to &#34; or &quot;."""
+    """Double-quoted text content should be safely rendered."""
     html = render_email_html(sample_summaries)
     assert (
-        "Article &#34;Two&#34; with quotes" in html or "Article &quot;Two&quot; with quotes" in html
+        "Article &#34;Two&#34; with quotes" in html
+        or "Article &quot;Two&quot; with quotes" in html
+        or 'Article "Two" with quotes' in html
     )
+
+
+def test_render_rejects_non_http_article_urls(sample_summary: Summary):
+    sample_summary.url = "javascript:alert(1)"
+    sample_summary.image_url = "javascript:alert(1)"
+
+    html = render_email_html([sample_summary])
+
+    assert 'href="javascript:' not in html
+    assert 'src="javascript:' not in html
 
 
 def test_render_includes_theme_colors():
@@ -347,3 +359,36 @@ async def test_send_daily_digest_async_batches_with_delay(
     assert failed == 0
     # 3 batches (2+2+1) -> 2 inter-batch delays
     assert mock_sleep.call_count == 2
+
+
+def test_render_email_text_contains_titles_and_urls(sample_summaries: list[Summary]):
+    from daily_bot.emailer import render_email_text
+
+    text = render_email_text(sample_summaries)
+    assert "Article One" in text
+    assert "Summary one body text." in text
+    assert "https://www.bbc.com/news/articles/one" in text
+
+
+def test_build_message_contains_both_plain_and_html(test_settings):
+    msg = _build_message(test_settings, "user@example.com", "<html>body</html>", "plain text")
+    parts = list(msg.walk())
+    types = [p.get_content_type() for p in parts]
+    assert "text/plain" in types
+    assert "text/html" in types
+
+
+@patch("daily_bot.emailer.smtplib.SMTP_SSL")
+async def test_send_daily_digest_async_aborts_on_auth_error(
+    mock_smtp, test_settings, sample_summaries: list[Summary]
+):
+    mock_smtp.return_value.__enter__.return_value.login.side_effect = (
+        smtplib.SMTPAuthenticationError(535, b"Invalid credentials")
+    )
+    test_settings.email_batch_size = 2
+    subscribers = ["a@x.com", "b@x.com", "c@x.com", "d@x.com"]
+
+    sent, failed = await send_daily_digest_async(test_settings, sample_summaries, subscribers)
+    assert sent == 0
+    assert failed == 2
+    assert mock_smtp.call_count == 1

@@ -6,7 +6,7 @@ import httpx
 
 from daily_bot.models import ScrapedArticle
 from daily_bot.sources import G1Source, default_registry
-from daily_bot.sources.base import NewsSourceProtocol
+from daily_bot.sources.base import NewsSource
 
 # ---------------- Fixtures ----------------
 
@@ -140,19 +140,18 @@ def g1_article_html_title_class_only() -> str:
 </html>"""
 
 
-# ---------------- Source identity tests ----------------
+# ---------------- Class & Registry tests ----------------
 
 
-def test_g1_source_name():
-    assert G1Source().name == "g1"
+def test_g1_source_registered():
+    assert "g1" in default_registry.names()
+    assert isinstance(default_registry.get("g1"), G1Source)
 
 
-def test_g1_source_language():
-    assert G1Source().language == "pt-BR"
-
-
-def test_g1_source_default_homepage():
+def test_g1_source_defaults():
     src = G1Source()
+    assert src.name == "g1"
+    assert src.language == "pt-BR"
     assert src.homepage_url == "https://g1.globo.com"
 
 
@@ -161,8 +160,8 @@ def test_g1_source_custom_homepage():
     assert src.homepage_url == "https://g1.globo.com/politica/"
 
 
-def test_g1_source_satisfies_protocol():
-    assert isinstance(G1Source(), NewsSourceProtocol)
+def test_g1_source_is_news_source():
+    assert isinstance(G1Source(), NewsSource)
 
 
 # ---------------- fetch_urls tests ----------------

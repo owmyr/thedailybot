@@ -20,8 +20,10 @@ Async pipeline:
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import logging
+import re
 import sys
 from collections import defaultdict
 from datetime import UTC, datetime
@@ -34,7 +36,7 @@ from .config import Settings, load_settings
 from .emailer import render_email_html, send_daily_digest_async
 from .groq_client import AsyncGroqClient
 from .llm_client import LLMClient
-from .models import Summary
+from .models import FAILED_PLACEHOLDER, Summary
 from .scraper import _build_client
 from .sources import NewsSource, default_registry
 from .summarizer import AsyncGeminiClient, classify_article, summarize_article
@@ -51,10 +53,10 @@ def _configure_logging(level: str) -> None:
     )
 
 
-def _safe_log(date_str: str, email: str, status: str, error: str | None) -> None:
+async def _safe_log(date_str: str, email: str, status: str, error: str | None) -> None:
     """Persist a per-subscriber send result; never raise into the dispatcher."""
     try:
-        db.log_email_send(date_str, email, status, error)
+        await asyncio.to_thread(db.log_email_send, date_str, email, status, error)
     except Exception:
         logger.exception("Failed to write email_log entry for %s", email)
 
@@ -66,10 +68,11 @@ def _parse_sources(settings: Settings) -> list[str]:
 
 def _resolve_source(
     name: str,
+    settings: Settings | None = None,
 ) -> NewsSource | None:
     """Look up a source in the default registry. Returns None on failure."""
     try:
-        return default_registry.get(name)
+        return default_registry.get(name, settings=settings)
     except KeyError:
         logger.error("Unknown source '%s'. Available: %s", name, default_registry.names())
         return None
@@ -108,11 +111,15 @@ async def _process_one(
         logger.warning("Circuit open; skipping: %s", url)
         return None
 
-    article = await source.scrape_article(http_client, url)
+    try:
+        article = await source.scrape_article(http_client, url)
+    except Exception:
+        logger.exception("Scraping crashed for %s", url)
+        breaker.record_failure()
+        return None
     if not article:
         breaker.record_failure()
         return None
-    breaker.record_success()
 
     try:
         summary = await summarize_article(
@@ -123,10 +130,14 @@ async def _process_one(
             language=source.language,
             url=url,
             section=article.section,
+            boilerplate=getattr(source, "BOILERPLATE_FILTERS", None),
         )
     except Exception:
         logger.exception("Summarization crashed for %s", url)
+        breaker.record_failure()
         return None
+
+    breaker.record_success()
 
     summary.source = article.source or source.name
     summary.url = url
@@ -134,10 +145,11 @@ async def _process_one(
     summary.section = article.section or ""
 
     try:
-        existing = db.get_existing_summaries(date_str)
-        existing_objs: list[Summary] = [Summary(**a) for a in existing if a.get("title")]
-        all_summaries = [*existing_objs, summary]
-        db.save_summaries(date_str, [s.model_dump() for s in all_summaries])
+        await asyncio.to_thread(
+            db.append_summary_transactional,
+            date_str,
+            summary.model_dump(),
+        )
         logger.info(
             "Summarized [%s]: %s [%s]",
             summary.source,
@@ -184,9 +196,6 @@ async def _process_source(
     process_semaphore = asyncio.Semaphore(settings.summarize_concurrency)
 
     async def _guarded(url: str) -> Summary | None:
-        if not breaker.allow():
-            logger.warning("Circuit open; skipping: %s", url)
-            return None
         async with process_semaphore, scrape_semaphore:
             return await _process_one(
                 settings,
@@ -198,11 +207,17 @@ async def _process_source(
                 breaker,
             )
 
-    results = await asyncio.gather(*(_guarded(u) for u in new_urls))
-    return [r for r in results if r is not None]
-
-
-FAILED_PLACEHOLDER = "Summary generation failed."
+    results = await asyncio.gather(
+        *(_guarded(u) for u in new_urls),
+        return_exceptions=True,
+    )
+    summaries: list[Summary] = []
+    for result in results:
+        if not isinstance(result, Summary | type(None)):
+            logger.error("Article task failed: %s", result, exc_info=result)
+        elif result is not None:
+            summaries.append(result)
+    return summaries
 
 
 async def _retry_failed_articles(
@@ -239,7 +254,7 @@ async def _retry_failed_articles(
                     "Circuit open; stopping retry pass at %d/%d", len(succeeded), len(failed)
                 )
                 break
-            source = _resolve_source(f.source) if f.source else None
+            source = _resolve_source(f.source, settings) if f.source else None
             if source is None:
                 logger.error("Unknown source '%s' for failed article %s; skipping", f.source, f.url)
                 still_failed.append(f)
@@ -252,10 +267,12 @@ async def _retry_failed_articles(
                 article = await source.scrape_article(http_client, f.url)
             except Exception:
                 logger.exception("Re-scrape failed for %s", f.url)
+                breaker.record_failure()
                 still_failed.append(f)
                 continue
             if article is None:
                 logger.error("Re-scrape returned None for %s", f.url)
+                breaker.record_failure()
                 still_failed.append(f)
                 continue
             client = _select_client(source.language, groq_client, gemini)
@@ -267,19 +284,22 @@ async def _retry_failed_articles(
                     settings,
                     language=source.language,
                     url=f.url,
+                    section=article.section,
+                    boilerplate=getattr(source, "BOILERPLATE_FILTERS", None),
                 )
             except Exception:
                 logger.exception("Re-summarize crashed for %s", f.url)
+                breaker.record_failure()
                 still_failed.append(f)
                 continue
             new_summary.source = f.source or source.name
             new_summary.url = f.url
             # Prefer the freshly-scraped image; fall back to the stored
-            # one if the new scrape didn't return an image. Mirrors
-            # the normal-mode behavior on line 111.
+            # one if the new scrape didn't return an image.
             new_summary.image_url = article.image_url or f.image_url or ""
             # Only replace if the new attempt actually produced something
             if (new_summary.summary or "").strip() and new_summary.summary != FAILED_PLACEHOLDER:
+                breaker.record_success()
                 succeeded.append(new_summary)
                 logger.info(
                     "Retry succeeded [%s]: %s [%s]",
@@ -288,6 +308,7 @@ async def _retry_failed_articles(
                     new_summary.category,
                 )
             else:
+                breaker.record_failure()
                 still_failed.append(f)
                 logger.warning("Retry still failed for %s", f.url)
 
@@ -363,10 +384,11 @@ async def run_async(
     today_str = datetime.now(UTC).strftime("%Y-%m-%d")
     logger.info("=== The Daily Bot starting (date=%s) ===", today_str)
 
+    health.reset_stale_run()
     health.record_run_start(today_str)
     gemini = AsyncGeminiClient(settings)
     groq_client: AsyncGroqClient | None = None
-    if settings.groq_api_key:
+    if settings.groq_api_key.get_secret_value():
         groq_client = AsyncGroqClient(settings)
         logger.info(
             "Groq client initialized (model=%s). English sources will use Groq.",
@@ -415,9 +437,7 @@ async def run_async(
 
         # Persist the re-derived categories back to Firestore so the
         # public preview (latestNews Cloud Function) and the email template
-        # both reflect the latest classifier rules. This is a single write
-        # that runs only on days when there are no NEW articles to process
-        # -- otherwise _process_one() will save the full list anyway.
+        # both reflect the latest classifier rules.
         if existing_summaries:
             try:
                 db.save_summaries(
@@ -437,7 +457,7 @@ async def run_async(
 
         async with _build_client(settings) as http_client:
             for name in source_names:
-                source = _resolve_source(name)
+                source = _resolve_source(name, settings)
                 if source is None:
                     continue
                 client = _select_client(source.language, groq_client, gemini)
@@ -512,7 +532,7 @@ async def run_async(
             # real subscriber). If --to is set and this group doesn't
             # contain that address, skip the group entirely.
             if to:
-                filtered = [e for e in emails if e == to]
+                filtered = [e for e in emails if e.casefold() == to.casefold()]
                 if not filtered:
                     logger.info(
                         "[--to %s] skipping group %s (recipient not in this group)",
@@ -622,47 +642,40 @@ def run(
     )
 
 
+def _email_arg(value: str) -> str:
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+        raise argparse.ArgumentTypeError(f"invalid email: {value}")
+    return value
+
+
 def _parse_args(argv: list[str]) -> dict[str, object]:
-    """Parse minimal CLI flags without pulling in argparse."""
-    if "--help" in argv or "-h" in argv:
-        print(
-            "Usage: python -m daily_bot [OPTIONS]\n"
-            "\n"
-            "Options:\n"
-            "  --dry-run         Run the full pipeline (scrape, summarize, render,\n"
-            "                    save template to Firestore) but skip SMTP dispatch.\n"
-            "                    The would-be dispatch is logged instead. Safe to\n"
-            "                    use locally without spamming subscribers.\n"
-            "  --retry-failed    Re-summarize only the articles already stored in\n"
-            "                    today's dailySummaries whose summary matches the\n"
-            "                    failure placeholder. Use after a quota-exhaustion\n"
-            "                    run, or whenever you see 'Summary generation failed.'\n"
-            "                    in the digest.\n"
-            "  --to EMAIL        Send the digest to EMAIL only (must be an existing\n"
-            "                    subscriber). Useful for verifying updated template\n"
-            "                    content without spamming the full list. Real SMTP\n"
-            "                    is used; combine with --dry-run to skip the send.\n"
-            "  --help, -h        Show this message and exit.\n"
-            "\n"
-            "By default the pipeline runs end-to-end and emails the daily digest to\n"
-            "all subscribers via SMTP. Be careful: running without any flag WILL\n"
-            "send real emails to all subscribers in Firestore.\n",
-        )
-        sys.exit(0)
-
-    to_email = ""
-    if "--to" in argv:
-        idx = argv.index("--to")
-        if idx + 1 < len(argv):
-            to_email = argv[idx + 1]
-        else:
-            print("Error: --to requires an EMAIL argument", file=sys.stderr)
-            sys.exit(2)
-
+    """Parse command-line options with standard argparse behavior."""
+    parser = argparse.ArgumentParser(
+        prog="python -m daily_bot",
+        description="Scrape, summarize, and email the daily news digest.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run the pipeline but skip SMTP dispatch.",
+    )
+    parser.add_argument(
+        "--retry-failed",
+        action="store_true",
+        help="Re-summarize only failed articles from today.",
+    )
+    parser.add_argument(
+        "--to",
+        type=_email_arg,
+        default="",
+        metavar="EMAIL",
+        help="Send only to this existing subscriber.",
+    )
+    parsed = parser.parse_args(argv)
     return {
-        "retry_failed_only": "--retry-failed" in argv,
-        "dry_run": "--dry-run" in argv,
-        "to": to_email,
+        "retry_failed_only": parsed.retry_failed,
+        "dry_run": parsed.dry_run,
+        "to": parsed.to,
     }
 
 

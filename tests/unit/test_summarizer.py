@@ -7,13 +7,11 @@ import pytest
 from daily_bot.config import Settings
 from daily_bot.summarizer import (
     _RETRY_DELAY_CAP_SECONDS,
-    _build_category_prompt,
     _build_chunk_prompt,
     _build_fallback_prompt,
     _build_final_prompt,
     _extract_retry_delay,
     _parse_retry_delay_seconds,
-    _validate_category,
     chunk_text,
     classify_article,
     clean_article_text,
@@ -34,7 +32,7 @@ def test_clean_removes_timestamps():
 
 def test_clean_removes_boilerplate():
     text = "Follow BBC on Twitter.\nRelated Topics here.\nReal text"
-    cleaned = clean_article_text(text)
+    cleaned = clean_article_text(text, boilerplate=("Follow BBC", "Related Topics"))
     assert "Follow BBC" not in cleaned
     assert "Related Topics" not in cleaned
     assert "Real text" in cleaned
@@ -74,22 +72,6 @@ def test_chunk_handles_empty_text():
 # ---------------- category validation ----------------
 
 
-@pytest.mark.parametrize(
-    "raw,expected",
-    [
-        ("politics", "politics"),
-        ("POLITICS", "politics"),
-        ("world ", "world"),
-        ("tech news", "tech"),
-        ("sports", "other"),
-        ("", "other"),
-        (None, "other"),
-    ],
-)
-def test_validate_category(raw, expected):
-    assert _validate_category(raw) == expected
-
-
 # ---------------- prompt builders ----------------
 
 
@@ -110,12 +92,6 @@ def test_fallback_prompt_includes_title_and_article():
     prompt = _build_fallback_prompt("T", "Article body")
     assert "T" in prompt
     assert "Article body" in prompt
-
-
-def test_category_prompt_includes_categories():
-    prompt = _build_category_prompt("T", "S")
-    for cat in ["politics", "world", "business", "tech", "other"]:
-        assert cat in prompt
 
 
 # ---------------- end-to-end summarize (with FakeGeminiClient) ----------------

@@ -123,19 +123,19 @@
         const data = await response.json();
 
         if (response.ok) {
-          messageArea.innerHTML = `<span class="text-brand-sage">✓ ${data.message || "You have been unsubscribed."}</span>`;
+           messageArea.textContent = `✓ ${data.message || "You have been unsubscribed."}`;
           emailInput.value = "";
           // Disable button permanently on success
           submitButton.classList.add("bg-stone-300", "cursor-not-allowed", "hover:bg-stone-300");
           submitButton.innerText = "Unsubscribed";
         } else {
-          messageArea.innerHTML = `<span class="text-brand-clay">✕ ${data.message || "Something went wrong."}</span>`;
+           messageArea.textContent = `✕ ${data.message || "Something went wrong."}`;
           submitButton.disabled = false;
           submitButton.innerText = originalText;
         }
 
       } catch (err) {
-        messageArea.innerHTML = `<span class="text-brand-clay">✕ Network error. Please try again.</span>`;
+         messageArea.textContent = "✕ Network error. Please try again.";
         submitButton.disabled = false;
         submitButton.innerText = originalText;
       }

@@ -275,10 +275,11 @@ async def test_subscribers_with_only_bbc_get_only_bbc_articles(test_settings: Se
     assert recipients == {"alice@example.com", "bob@example.com"}
 
     for _, message in _RecordingSMTP.sends:
-        assert "BBC One" in message
-        assert "BBC Two" in message
-        assert "G1 Um" not in message
-        assert "G1 Dois" not in message
+        body = _extract_html_body(message)
+        assert "BBC One" in body
+        assert "BBC Two" in body
+        assert "G1 Um" not in body
+        assert "G1 Dois" not in body
 
 
 async def test_subscribers_with_only_g1_get_only_g1_articles(test_settings: Settings):
@@ -302,10 +303,11 @@ async def test_subscribers_with_only_g1_get_only_g1_articles(test_settings: Sett
     assert len(_RecordingSMTP.sends) == 1
     recipient, message = _RecordingSMTP.sends[0]
     assert recipient == "carlos@example.com"
-    assert "G1 Um" in message
-    assert "G1 Dois" in message
-    assert "BBC One" not in message
-    assert "BBC Two" not in message
+    body = _extract_html_body(message)
+    assert "G1 Um" in body
+    assert "G1 Dois" in body
+    assert "BBC One" not in body
+    assert "BBC Two" not in body
 
 
 async def test_subscribers_with_both_sources_get_both(test_settings: Settings):

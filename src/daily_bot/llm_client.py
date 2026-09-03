@@ -7,8 +7,7 @@ for Portuguese) without leaking provider-specific code into the
 summarizer.
 """
 
-from __future__ import annotations
-
+import asyncio
 from typing import Protocol
 
 
@@ -36,3 +35,20 @@ class LLMClient(Protocol):
         entries represent failed generations for that prompt.
         """
         ...
+
+
+async def generate_many(
+    client: LLMClient,
+    prompts: list[str],
+    concurrency: int,
+) -> list[str | None]:
+    """Generate text for many prompts concurrently using a semaphore."""
+    if not prompts:
+        return []
+    semaphore = asyncio.Semaphore(concurrency)
+
+    async def _one(prompt: str) -> str | None:
+        async with semaphore:
+            return await client.generate(prompt)
+
+    return list(await asyncio.gather(*(_one(p) for p in prompts)))
