@@ -244,3 +244,28 @@ def test_subscriber_accepts_geo_fields():
     assert sub.browser_timezone == "America/Sao_Paulo"
     assert sub.lat == -23.55
     assert sub.lon == -46.63
+
+
+def test_parse_args_defaults():
+    """Default arguments when running without CLI flags."""
+    from daily_bot.__main__ import _parse_args
+
+    args = _parse_args([])
+    assert args == {"retry_failed_only": False, "dry_run": False, "to": ""}
+
+
+def test_parse_args_flags():
+    """Parsing individual flags."""
+    from daily_bot.__main__ import _parse_args
+
+    assert _parse_args(["--dry-run"])["dry_run"] is True
+    assert _parse_args(["--retry-failed"])["retry_failed_only"] is True
+    assert _parse_args(["--to", "alice@example.com"])["to"] == "alice@example.com"
+
+
+def test_parse_args_invalid_to():
+    """Invalid email passed to --to exits with code 2."""
+    from daily_bot.__main__ import _parse_args
+
+    with pytest.raises(SystemExit):
+        _parse_args(["--to", "not-an-email"])

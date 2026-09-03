@@ -643,6 +643,8 @@ def run(
 
 
 def _email_arg(value: str) -> str:
+    if not value:
+        return ""
     if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
         raise argparse.ArgumentTypeError(f"invalid email: {value}")
     return value
