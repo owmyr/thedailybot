@@ -61,9 +61,21 @@ async def _safe_log(date_str: str, email: str, status: str, error: str | None) -
         logger.exception("Failed to write email_log entry for %s", email)
 
 
+_SOURCE_PRIORITY: dict[str, int] = {
+    "bbc": 0,
+    "g1": 1,
+}
+
+
 def _parse_sources(settings: Settings) -> list[str]:
-    """Parse the comma-separated `sources` setting into a clean list."""
-    return [s.strip() for s in settings.sources.split(",") if s.strip()]
+    """Parse the comma-separated `sources` setting into a clean, prioritized list.
+
+    Sources are ordered according to ``_SOURCE_PRIORITY`` (BBC > G1) so that
+    high-priority sources execute first and consume Gemini's fresh daily quota before
+    lower-priority sources. Unregistered or unknown sources are placed after.
+    """
+    raw = [s.strip() for s in settings.sources.split(",") if s.strip()]
+    return sorted(raw, key=lambda name: _SOURCE_PRIORITY.get(name.lower(), 99))
 
 
 def _resolve_source(
@@ -229,14 +241,14 @@ async def _retry_failed_articles(
     before are left untouched. Updates Firestore with the new summaries
     and re-renders the email template at the end.
 
-    The client per article is chosen by ``_select_client`` based on the
-    source language: English sources go to Groq (if configured), all
-    other languages go to Gemini.
+    Failed articles are prioritized by source (_SOURCE_PRIORITY: BBC > G1)
+    so that BBC articles have first access to Gemini quota during retry.
     """
     failed = [s for s in existing_summaries if (s.summary or "").strip() == FAILED_PLACEHOLDER]
     if not failed:
         logger.info("No failed summaries to retry. Exiting.")
         return
+    failed.sort(key=lambda s: _SOURCE_PRIORITY.get((s.source or "").lower(), 99))
     logger.info("Found %d failed summaries to retry", len(failed))
 
     succeeded: list[Summary] = []

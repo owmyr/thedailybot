@@ -63,6 +63,8 @@ tests/
 │   ├── test_emailer.py
 │   ├── test_g1_scraper.py   # G1 source URL extraction, article scraping, section mapping
 │   ├── test_groq_client.py  # AsyncGroqClient construction, generate, retry, model selection
+│   ├── test_llm_client.py   # FallbackLLMClient failover, latching, reset
+│   ├── test_priority.py     # Source prioritization (BBC > G1) in parsing and retry
 │   ├── test_scraper.py
 │   ├── test_sources.py
 │   └── test_summarizer.py
@@ -84,7 +86,7 @@ functions/                   # Cloud Functions (Node.js)
 ### Pipeline Flow (`__main__.py`)
 
 1. Load settings -> record health start
-2. For each configured source (comma-separated `SOURCES` env var, e.g. `"bbc,g1"`):
+2. Parse and prioritize configured sources (`_SOURCE_PRIORITY`: BBC > G1 > others) so that BBC always gets first access to Gemini daily quota. For each source:
    a. `fetch_urls()` -> get article URLs
    b. Dedup against Firestore `dailySummaries/{date}`
    c. Scrape + summarize concurrently (`asyncio.Semaphore` bounded). The scraper extracts `article.section` from page metadata (OG/legacy `<meta>` tags, JSON-LD) for sources that expose it (BBC).
