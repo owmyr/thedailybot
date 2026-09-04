@@ -25,13 +25,13 @@ class Settings(BaseSettings):
     groq_api_key: SecretStr = Field(
         default=SecretStr(""),
         description=(
-            "Groq API key. When set, English sources are summarized via Groq "
-            "(Llama 3.3 70B) instead of Gemini. Empty = use Gemini for everything."
+            "Groq API key. Used as automatic fallback when Gemini quota is exhausted. "
+            "Empty = use Gemini without fallback."
         ),
     )
     groq_model: str = Field(
-        default="llama-3.3-70b-versatile",
-        description="Groq model name. llama-3.3-70b-versatile is recommended for summarization.",
+        default="llama-3.1-8b-instant",
+        description="Groq model name. llama-3.1-8b-instant is active on Groq free tier.",
     )
     groq_retries: int = Field(
         default=3,

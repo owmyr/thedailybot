@@ -35,7 +35,7 @@ from .circuit_breaker import CircuitBreaker
 from .config import Settings, load_settings
 from .emailer import render_email_html, send_daily_digest_async
 from .groq_client import AsyncGroqClient
-from .llm_client import LLMClient
+from .llm_client import FallbackLLMClient, LLMClient
 from .models import FAILED_PLACEHOLDER, Summary
 from .scraper import _build_client
 from .sources import NewsSource, default_registry
@@ -83,18 +83,13 @@ def _select_client(
     groq_client: AsyncGroqClient | None,
     gemini_client: AsyncGeminiClient,
 ) -> LLMClient:
-    """Route a source to the right LLM client based on language.
+    """Route sources to Gemini primary with Groq automatic fallback.
 
-    English sources go to Groq when configured (faster, higher free
-    tier). All other languages (including PT-BR and any future
-    non-English source) go to Gemini for best quality.
-
-    Falls back to Gemini when Groq isn't configured, so behavior is
-    unchanged for users who haven't set GROQ_API_KEY.
+    Gemini is used as the primary provider for all sources (both English
+    and Portuguese) to ensure optimal summary quality. Groq is used as
+    an automatic failover provider when Gemini exhausts its daily quota.
     """
-    if language == "en" and groq_client is not None:
-        return groq_client
-    return gemini_client
+    return FallbackLLMClient(primary=gemini_client, fallback=groq_client)
 
 
 async def _process_one(
@@ -391,11 +386,11 @@ async def run_async(
     if settings.groq_api_key.get_secret_value():
         groq_client = AsyncGroqClient(settings)
         logger.info(
-            "Groq client initialized (model=%s). English sources will use Groq.",
+            "Groq client initialized (model=%s) as fallback for Gemini.",
             settings.groq_model,
         )
     else:
-        logger.info("GROQ_API_KEY not set; all sources will use Gemini.")
+        logger.info("GROQ_API_KEY not set; Gemini will run without Groq fallback.")
     breaker = CircuitBreaker(
         threshold=settings.circuit_breaker_threshold,
         cooldown_seconds=settings.circuit_breaker_cooldown_seconds,

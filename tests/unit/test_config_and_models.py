@@ -46,7 +46,7 @@ def test_settings_groq_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path):
         sender_password="password",
         groq_api_key="test-groq-key",
     )
-    assert settings.groq_model == "llama-3.3-70b-versatile"
+    assert settings.groq_model == "llama-3.1-8b-instant"
     assert settings.groq_retries == 3
 
 

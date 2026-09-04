@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from groq import APIError, AsyncGroq, RateLimitError
+from groq import APIError, AsyncGroq, AuthenticationError, RateLimitError
 
 from .config import Settings
 from .llm_client import generate_many as _generate_many
@@ -38,7 +38,7 @@ class AsyncGroqClient:
 
     Satisfies the :class:`daily_bot.llm_client.LLMClient` protocol.
 
-    The Groq free tier (30 req/min, ~1440 req/day) is generous enough
+    The Groq free tier (30 req/min, ~14400 req/day) is generous enough
     that we don't need a quota-exhaustion latch like the Gemini client.
     A simple retry-with-exponential-backoff is sufficient.
     """
@@ -53,6 +53,7 @@ class AsyncGroqClient:
         self._client = AsyncGroq(api_key=api_key)
         self._model = settings.groq_model
         self._retries = settings.groq_retries
+        self._auth_failed = False
 
     async def generate(self, prompt: str) -> str | None:
         """Generate text from a prompt with retries. Returns None on failure.
@@ -60,7 +61,11 @@ class AsyncGroqClient:
         Transient errors (429 rate limit, 5xx server, network) are
         retried with exponential backoff. After all retries are
         exhausted, returns ``None`` so the caller can use a fallback.
+        Authentication errors fail immediately without retrying.
         """
+        if self._auth_failed:
+            return None
+
         for attempt in range(1, self._retries + 1):
             try:
                 response = await self._client.chat.completions.create(
@@ -77,6 +82,10 @@ class AsyncGroqClient:
                 if text:
                     return text.strip()
                 logger.warning("Groq returned empty text (attempt %d)", attempt)
+                return None
+            except AuthenticationError as exc:
+                self._auth_failed = True
+                logger.error("Groq authentication failed (status 401): %s. Disabling Groq.", exc)
                 return None
             except RateLimitError as exc:
                 wait = 2 * attempt

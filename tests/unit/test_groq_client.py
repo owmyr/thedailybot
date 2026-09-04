@@ -166,7 +166,7 @@ async def test_generate_passes_system_and_user_messages():
     client._client = stub  # type: ignore[assignment]
     await client.generate("My prompt here.")
     call = stub.calls[0]
-    assert call["model"] == "llama-3.3-70b-versatile"
+    assert call["model"] == "llama-3.1-8b-instant"
     messages = call["messages"]
     assert len(messages) == 2
     assert messages[0]["role"] == "system"
@@ -176,11 +176,31 @@ async def test_generate_passes_system_and_user_messages():
 
 async def test_generate_uses_configured_model():
     """A custom groq_model setting is passed to the API."""
-    client = AsyncGroqClient(_settings(groq_model="llama-3.3-70b-versatile"))
+    client = AsyncGroqClient(_settings(groq_model="custom-model"))
     stub = _StubGroqClient(responses=["x"])
     client._client = stub  # type: ignore[assignment]
     await client.generate("prompt")
-    assert stub.calls[0]["model"] == "llama-3.3-70b-versatile"
+    assert stub.calls[0]["model"] == "custom-model"
+
+
+async def test_generate_fast_fails_on_authentication_error():
+    """An AuthenticationError fails immediately and latches without retrying."""
+    from groq import AuthenticationError
+
+    client = AsyncGroqClient(_settings(groq_retries=3))
+    err = AuthenticationError("invalid api key", response=_fake_response(), body=None)
+    stub = _StubGroqClient(errors=[err, err, err])
+    client._client = stub  # type: ignore[assignment]
+
+    result = await client.generate("Summarize this article.")
+    assert result is None
+    assert len(stub.calls) == 1  # Only 1 call, no retries!
+    assert client._auth_failed is True
+
+    # Subsequent call immediately returns None without making another network request
+    result2 = await client.generate("Another article.")
+    assert result2 is None
+    assert len(stub.calls) == 1
 
 
 async def test_generate_many_runs_all_prompts():

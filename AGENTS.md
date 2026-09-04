@@ -136,12 +136,12 @@ functions/                   # Cloud Functions (Node.js)
 
 ### LLM Provider Routing
 
-- `_select_client(language, groq_client, gemini)` in `__main__.py` chooses the LLM provider per source.
-- **English sources** (e.g. BBC) → Groq (when `GROQ_API_KEY` is set), else Gemini.
-- **All other languages** (e.g. Portuguese G1) → Gemini (better non-English quality).
+- `_select_client(language, groq_client, gemini)` in `__main__.py` configures `FallbackLLMClient(primary=gemini_client, fallback=groq_client)`.
+- **Primary for all sources**: Gemini summarizes all articles (both English BBC and Portuguese G1) to maximize quality.
+- **Automatic Fallback**: If Gemini fails or exhausts quota (`quota_exhausted` latch), `FallbackLLMClient` latches failover and automatically delegates summarization to Groq (when `GROQ_API_KEY` is configured).
 - Both `AsyncGroqClient` and `AsyncGeminiClient` satisfy the `LLMClient` protocol in `llm_client.py` — the same `generate()` / `generate_many()` interface.
-- When `GROQ_API_KEY` is unset, the pipeline is identical to the Gemini-only version. Set it in `.env` or as a GitHub secret to enable Groq.
-- `AsyncGroqClient` uses simple retry-with-exponential-backoff (no quota-exhaustion latch needed; Groq free tier is 30 req/min and ~1440 req/day).
+- When `GROQ_API_KEY` is unset, Gemini operates without fallback. Set it in `.env` or as a GitHub secret to enable Groq failover.
+- `AsyncGroqClient` uses simple retry-with-exponential-backoff, with immediate fast-fail on 401 authentication errors.
 
 ### Firestore Collections
 
@@ -155,7 +155,7 @@ functions/                   # Cloud Functions (Node.js)
 
 ### Config (Pydantic BaseSettings)
 
-All settings in `config.py`, loaded from `.env` or env vars. Required: `FIREBASE_CREDENTIALS`, `SENDER_EMAIL`, `SENDER_PASSWORD`. At least one of `GOOGLE_API_KEY` or `GROQ_API_KEY` should be set (otherwise the pipeline cannot summarize any articles). Everything else has defaults. Notable: `SOURCES="bbc,g1"`, `G1_HOMEPAGE_URL="https://g1.globo.com"`, `BBC_NEWS_URL="https://www.bbc.com/news"`, `GROQ_API_KEY=""` (opt-in), `GROQ_MODEL="llama-3.3-70b-versatile"`, `GROQ_RETRIES=3`.
+All settings in `config.py`, loaded from `.env` or env vars. Required: `FIREBASE_CREDENTIALS`, `SENDER_EMAIL`, `SENDER_PASSWORD`. At least one of `GOOGLE_API_KEY` or `GROQ_API_KEY` should be set (otherwise the pipeline cannot summarize any articles). Everything else has defaults. Notable: `SOURCES="bbc,g1"`, `G1_HOMEPAGE_URL="https://g1.globo.com"`, `BBC_NEWS_URL="https://www.bbc.com/news"`, `GROQ_API_KEY=""` (opt-in fallback), `GROQ_MODEL="llama-3.1-8b-instant"`, `GROQ_RETRIES=3`.
 
 ### Important Import Bindings
 
@@ -192,6 +192,7 @@ All settings in `config.py`, loaded from `.env` or env vars. Required: `FIREBASE
 - **Subscriber migration**: Existing Firestore subscribers without `sources` field default to `["bbc"]` on read. No manual migration needed.
 - **MIME body in tests**: `SMTP.sendmail()` captures base64-encoded HTML. To assert on rendered content, decode it first using the `_extract_html_body()` helper from `tests/integration/test_subscriber_routing.py`.
 - **BBC article URLs**: Real BBC URLs are `https://www.bbc.com/news/articles/<hash>` — they carry no section in the path. The section must come from page metadata (extracted by `_extract_section()` in `scraper.py`). If you add a new BBC-like source whose URLs also lack a section path, populate `ScrapedArticle.section` in the scrape step.
-- **Gemini free-tier quota**: The free tier is **5 req/min, 20 req/day**. With `SOURCES=bbc,g1` and `article_limit=3` (default), the pipeline uses **6-9 API calls/day** for G1 only (BBC uses Groq). Each short article is 1 call; longer articles (2+ chunks) take 2-3 calls; **category classification is deterministic** (URL pattern + section + title keyword) so it costs 0 calls. The `AsyncGeminiClient` latches a `quota_exhausted` flag on the **second consecutive** 429, but the latch is now **time-based** and auto-clears after 65s, so a per-minute burst doesn't poison the rest of the run. To recover from a real daily exhaustion: wait for the quota to reset, then re-run `python -m daily_bot --retry-failed`. **Inter-call throttling** (`gemini_min_call_interval_seconds=13`) plus `summarize_concurrency=1` keeps calls comfortably under the 5 req/min cap.
-- **Groq opt-in**: `GROQ_API_KEY` defaults to an empty string. Without it, all sources (including English ones) use Gemini. Set it in `.env` or as a GitHub secret to route English sources to Groq and leave Gemini quota for PT-BR / non-English sources.
-- **Groq model**: The default `llama-3.3-70b-versatile` works well for English summarization. Other Groq models can be selected via `GROQ_MODEL`.
+- **Gemini free-tier quota**: The free tier is **5 req/min, 20 req/day**. With `SOURCES=bbc,g1` and `article_limit=3` (default), all articles attempt Gemini first. Each short article is 1 call; longer articles (2+ chunks) take 2-3 calls; **category classification is deterministic** (URL pattern + section + title keyword) so it costs 0 calls. The `AsyncGeminiClient` latches a `quota_exhausted` flag on the **second consecutive** 429, which triggers `FallbackLLMClient` to fail over to Groq seamlessly for remaining articles.
+- **Groq fallback**: `GROQ_API_KEY` defaults to an empty string. Without it, all sources use Gemini alone. Set it in `.env` or as a GitHub secret to provide automatic failover whenever Gemini quota is exhausted.
+- **Groq model**: The default `llama-3.1-8b-instant` is available on the Groq free tier. Other Groq models can be selected via `GROQ_MODEL`.
+
