@@ -34,8 +34,7 @@ from . import db, health
 from .circuit_breaker import CircuitBreaker
 from .config import Settings, load_settings
 from .emailer import render_email_html, send_daily_digest_async
-from .groq_client import AsyncGroqClient
-from .llm_client import FallbackLLMClient, LLMClient
+from .llm_client import LLMClient
 from .models import FAILED_PLACEHOLDER, Summary
 from .scraper import _build_client
 from .sources import NewsSource, default_registry
@@ -92,16 +91,10 @@ def _resolve_source(
 
 def _select_client(
     language: str,
-    groq_client: AsyncGroqClient | None,
     gemini_client: AsyncGeminiClient,
 ) -> LLMClient:
-    """Route sources to Gemini primary with Groq automatic fallback.
-
-    Gemini is used as the primary provider for all sources (both English
-    and Portuguese) to ensure optimal summary quality. Groq is used as
-    an automatic failover provider when Gemini exhausts its daily quota.
-    """
-    return FallbackLLMClient(primary=gemini_client, fallback=groq_client)
+    """Route sources to the multi-model Gemini client."""
+    return gemini_client
 
 
 async def _process_one(
@@ -230,7 +223,6 @@ async def _process_source(
 async def _retry_failed_articles(
     settings: Settings,
     gemini: AsyncGeminiClient,
-    groq_client: AsyncGroqClient | None,
     breaker: CircuitBreaker,
     today_str: str,
     existing_summaries: list[Summary],
@@ -282,7 +274,7 @@ async def _retry_failed_articles(
                 breaker.record_failure()
                 still_failed.append(f)
                 continue
-            client = _select_client(source.language, groq_client, gemini)
+            client = _select_client(source.language, gemini)
             try:
                 new_summary = await summarize_article(
                     client,
@@ -394,15 +386,7 @@ async def run_async(
     health.reset_stale_run()
     health.record_run_start(today_str)
     gemini = AsyncGeminiClient(settings)
-    groq_client: AsyncGroqClient | None = None
-    if settings.groq_api_key.get_secret_value():
-        groq_client = AsyncGroqClient(settings)
-        logger.info(
-            "Groq client initialized (model=%s) as fallback for Gemini.",
-            settings.groq_model,
-        )
-    else:
-        logger.info("GROQ_API_KEY not set; Gemini will run without Groq fallback.")
+    logger.info("Gemini multi-model client initialized (models=%s)", settings.gemini_models)
     breaker = CircuitBreaker(
         threshold=settings.circuit_breaker_threshold,
         cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
@@ -457,9 +441,7 @@ async def run_async(
         new_summaries: list[Summary] = []
 
         if retry_failed_only:
-            await _retry_failed_articles(
-                settings, gemini, groq_client, breaker, today_str, existing_summaries
-            )
+            await _retry_failed_articles(settings, gemini, breaker, today_str, existing_summaries)
             return
 
         async with _build_client(settings) as http_client:
@@ -467,7 +449,7 @@ async def run_async(
                 source = _resolve_source(name, settings)
                 if source is None:
                     continue
-                client = _select_client(source.language, groq_client, gemini)
+                client = _select_client(source.language, gemini)
                 client_name = type(client).__name__
                 logger.info(
                     "[%s] routing to %s (language=%s)",

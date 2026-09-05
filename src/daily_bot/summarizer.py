@@ -77,63 +77,88 @@ def _extract_retry_delay(exc: _genai_errors.APIError) -> float | None:
 
 
 class AsyncGeminiClient:
-    """Thin async wrapper around the new google-genai SDK with retries + backoff.
+    """Thin async wrapper around the new google-genai SDK with multi-model cascading and retries.
 
     Satisfies the :class:`daily_bot.llm_client.LLMClient` protocol.
 
-    Retries honor the API's own ``retryDelay`` hint on 429 quota errors
-    (clamped to ``_RETRY_DELAY_CAP_SECONDS``) so we don't waste retries
-    by sleeping too short, or stall the pipeline by waiting 60+ seconds
-    on a daily-quota exhaustion that won't recover in time.
+    Cascades through ``settings.gemini_models`` in quality-first order:
+    ``gemini-3.8-flash`` > ``gemini-3.7-flash`` > ``gemini-3.6-flash`` >
+    ``gemini-3.5-flash`` > ``gemini-3.5-flash-lite`` > ``gemini-3.1-flash-lite``.
 
-    On the first 429/RESOURCE_EXHAUSTED error the client latches a
-    ``quota_exhausted`` flag; every subsequent ``generate()`` call
-    short-circuits and returns ``None`` without making a network request.
-    This prevents a daily-quota outage from turning into hours of sleep
-    loops. The flag can be cleared with ``reset_quota_exhausted()`` once
-    the user knows the quota has been refilled.
+    - **503 (Model Overloaded / Service Unavailable)**: Retried up to
+      ``settings.gemini_busy_retries`` times on the *same model* with
+      exponential backoff without failing over prematurely.
+    - **429 (Resource Exhausted / Quota Limit)**: Latch the model as exhausted
+      for the current run and immediately fail over to the next model in the cascade.
+    - **All models exhausted**: If all configured models hit quota limits,
+      the client short-circuits subsequent calls and returns ``None``.
     """
 
     def __init__(self, settings: Settings) -> None:
         self._client = _genai.Client(api_key=settings.google_api_key.get_secret_value())
-        self._model = settings.gemini_model
+        self._models: list[str] = list(settings.gemini_models)
+        self._active_model_idx: int = 0
+        self._exhausted_models: set[str] = set()
         self._retries = settings.gemini_retries
+        self._busy_retries = settings.gemini_busy_retries
         self._min_interval = settings.gemini_min_call_interval_seconds
-        self._quota_exhausted_at: float | None = None
         self._last_call_at: float | None = None
         self._throttle_lock = asyncio.Lock()
-        self._quota_lock = asyncio.Lock()
+        self._model_lock = asyncio.Lock()
+
+    @property
+    def current_model(self) -> str:
+        """Return the currently active Gemini model name."""
+        if self._active_model_idx < len(self._models):
+            return self._models[self._active_model_idx]
+        return self._models[-1]
+
+    @property
+    def _model(self) -> str:
+        """Backwards-compatibility alias for the current model."""
+        return self.current_model
+
+    @_model.setter
+    def _model(self, val: str) -> None:
+        """Backwards-compatibility setter for tests."""
+        self._models = [val]
+        self._active_model_idx = 0
+        self._exhausted_models.clear()
 
     @property
     def quota_exhausted(self) -> bool:
-        """True when the per-minute or daily quota is currently latched.
-
-        The latch auto-clears after ``_RETRY_DELAY_CAP_SECONDS`` (65s), so a
-        per-minute burst doesn't poison the rest of the run. A genuine
-        daily-exhaustion run will keep hitting the latch and the user
-        notices via ``--retry-failed``.
-        """
-        if self._quota_exhausted_at is None:
-            return False
-        if (time.monotonic() - self._quota_exhausted_at) > _RETRY_DELAY_CAP_SECONDS:
-            self._quota_exhausted_at = None
-            return False
-        return True
+        """True when all models in the cascade have exhausted their quotas."""
+        return len(self._exhausted_models) >= len(self._models)
 
     def reset_quota_exhausted(self) -> None:
-        """Clear the quota-exhausted latch (e.g. after a manual quota reset)."""
-        self._quota_exhausted_at = None
+        """Clear the quota-exhausted state and reset to the top-tier model."""
+        self._exhausted_models.clear()
+        self._active_model_idx = 0
+
+    async def _advance_model(self, failed_model: str) -> str | None:
+        """Mark `failed_model` as exhausted and advance `_active_model_idx`."""
+        async with self._model_lock:
+            self._exhausted_models.add(failed_model)
+            while (
+                self._active_model_idx < len(self._models)
+                and self._models[self._active_model_idx] in self._exhausted_models
+            ):
+                self._active_model_idx += 1
+
+            if self._active_model_idx < len(self._models):
+                next_model = self._models[self._active_model_idx]
+                logger.warning(
+                    "Failing over from '%s' to '%s' (%d/%d models remaining)",
+                    failed_model,
+                    next_model,
+                    len(self._models) - self._active_model_idx,
+                    len(self._models),
+                )
+                return next_model
+            return None
 
     async def _throttle(self) -> None:
-        """Sleep just enough so consecutive calls respect ``_min_interval``.
-
-        The Gemini free tier is 5 req/min. If the per-article summary uses
-        2-3 calls (chunk + merge + category) and the per-call latency is
-        ~13s, the calls naturally land within 13s of each other — but a
-        shorter call followed by a longer one can stack up. This guard
-        enforces a hard minimum spacing so a fast response can't sneak
-        the next request into the same per-minute bucket.
-        """
+        """Sleep just enough so consecutive calls respect ``_min_interval``."""
         if self._min_interval <= 0:
             return
         async with self._throttle_lock:
@@ -145,56 +170,91 @@ class AsyncGeminiClient:
             self._last_call_at = time.monotonic()
 
     async def generate(self, prompt: str) -> str | None:
-        """Generate text from a prompt with retries. Returns None on failure.
+        """Generate text from a prompt, cascading through models on quota exhaustion."""
+        while True:
+            async with self._model_lock:
+                if self.quota_exhausted or self._active_model_idx >= len(self._models):
+                    return None
+                model = self._models[self._active_model_idx]
 
-        Quota error policy: on the *first* 429/RESOURCE_EXHAUSTED we retry
-        once after the API-suggested delay (clamped to
-        ``_RETRY_DELAY_CAP_SECONDS``). A *second* consecutive quota error
-        latches the ``quota_exhausted`` flag and every later call returns
-        ``None`` immediately without making a network request.
+            busy_attempts = 0
+            general_attempts = 0
 
-        The latch is time-based: it auto-clears after
-        ``_RETRY_DELAY_CAP_SECONDS`` so a per-minute burst doesn't kill
-        the rest of the run. A genuine daily-exhaustion run will keep
-        re-latching and is best recovered via ``--retry-failed``.
-        """
-        async with self._quota_lock:
-            if self.quota_exhausted:
-                return None
-        for attempt in range(1, self._retries + 1):
-            await self._throttle()
-            try:
-                response = await self._client.aio.models.generate_content(
-                    model=self._model,
-                    contents=prompt,
-                )
-                self._last_call_at = time.monotonic()
-                text = getattr(response, "text", None)
-                if text:
-                    return str(text).strip()
-                logger.warning("Gemini returned no text (attempt %d)", attempt)
-                return None
-            except _genai_errors.APIError as exc:
-                code = getattr(exc, "code", None)
-                status = getattr(exc, "status", "")
-                is_quota = (
-                    code == 429
-                    or "RESOURCE_EXHAUSTED" in str(status)
-                    or "QUOTA" in str(status).upper()
-                )
-                if is_quota:
-                    api_delay = _extract_retry_delay(exc)
-                    if attempt == 1 and self._retries >= 2:
-                        # First quota error: wait the API-suggested delay
-                        # (capped) and try once more. A second 429 will
-                        # latch below.
-                        wait = api_delay if api_delay is not None else _RETRY_DELAY_CAP_SECONDS
-                        wait = min(wait, _RETRY_DELAY_CAP_SECONDS)
+            while True:
+                await self._throttle()
+                try:
+                    response = await self._client.aio.models.generate_content(
+                        model=model,
+                        contents=prompt,
+                    )
+                    self._last_call_at = time.monotonic()
+                    text = getattr(response, "text", None)
+                    if text:
+                        return str(text).strip()
+                    logger.warning("Gemini model '%s' returned empty text", model)
+                    general_attempts += 1
+                    if general_attempts >= self._retries:
+                        break
+                    await asyncio.sleep(2 * general_attempts)
+                except _genai_errors.APIError as exc:
+                    code = getattr(exc, "code", None)
+                    status = getattr(exc, "status", "")
+
+                    is_busy = (
+                        code == 503
+                        or "UNAVAILABLE" in str(status)
+                        or "OVERLOADED" in str(status).upper()
+                    )
+                    is_quota = (
+                        code == 429
+                        or "RESOURCE_EXHAUSTED" in str(status)
+                        or "QUOTA" in str(status).upper()
+                    )
+
+                    if is_busy:
+                        busy_attempts += 1
+                        if busy_attempts <= self._busy_retries:
+                            wait = min(2.0**busy_attempts, 32.0)
+                            logger.warning(
+                                "Gemini model '%s' busy/overloaded (attempt %d/%d, code=%s): %s "
+                                "-- sleeping %.1fs before retry on same model",
+                                model,
+                                busy_attempts,
+                                self._busy_retries,
+                                code,
+                                str(exc)[:160],
+                                wait,
+                            )
+                            await asyncio.sleep(wait)
+                            continue
+                        logger.error(
+                            "Gemini model '%s' busy retries exhausted (%d attempts); advancing model",
+                            model,
+                            self._busy_retries,
+                        )
+                        break
+
+                    if is_quota:
                         logger.warning(
-                            "Gemini quota error (attempt %d/%d, code=%s, status=%s): %s "
+                            "Gemini model '%s' quota exhausted (code=%s, status=%s): %s. "
+                            "Failing over to next model.",
+                            model,
+                            code,
+                            status,
+                            str(exc)[:160],
+                        )
+                        break
+
+                    # Other transient API errors (e.g. 500, network)
+                    general_attempts += 1
+                    if general_attempts < self._retries:
+                        wait = 2.0 * general_attempts
+                        logger.warning(
+                            "Gemini API error (attempt %d/%d, model=%s, code=%s, status=%s): %s "
                             "-- sleeping %.1fs before retry",
-                            attempt,
+                            general_attempts,
                             self._retries,
+                            model,
                             code,
                             status,
                             str(exc)[:160],
@@ -202,45 +262,30 @@ class AsyncGeminiClient:
                         )
                         await asyncio.sleep(wait)
                         continue
-                    # Second (or later) consecutive quota error: latch
-                    # with a timestamp. The latch auto-clears after
-                    # _RETRY_DELAY_CAP_SECONDS, so a per-minute burst
-                    # doesn't poison the entire run.
-                    async with self._quota_lock:
-                        self._quota_exhausted_at = time.monotonic()
-                        self._last_call_at = time.monotonic()
                     logger.error(
-                        "Gemini quota exhausted (attempt %d/%d, code=%s, status=%s): %s. "
-                        "Calls will short-circuit for the next %ss. "
-                        "Suggested retry delay from API: %ss",
-                        attempt,
-                        self._retries,
+                        "Gemini model '%s' retries exhausted for error code=%s; advancing model",
+                        model,
                         code,
-                        status,
-                        str(exc)[:160],
-                        _RETRY_DELAY_CAP_SECONDS,
-                        f"{api_delay:.1f}" if api_delay is not None else "n/a",
                     )
-                    return None
-                # Non-quota error: exponential backoff, no latch.
-                wait = 2 * attempt
-                logger.warning(
-                    "Gemini API error (attempt %d/%d, code=%s, status=%s): %s "
-                    "-- sleeping %.1fs before retry",
-                    attempt,
-                    self._retries,
-                    code,
-                    status,
-                    str(exc)[:160],
-                    wait,
-                )
-                if attempt < self._retries:
-                    await asyncio.sleep(wait)
-            except Exception:
-                logger.exception("Unexpected Gemini error (attempt %d)", attempt)
-                if attempt < self._retries:
-                    await asyncio.sleep(2 * attempt)
-        return None
+                    break
+                except Exception:
+                    general_attempts += 1
+                    logger.exception(
+                        "Unexpected Gemini error (attempt %d/%d, model=%s)",
+                        general_attempts,
+                        self._retries,
+                        model,
+                    )
+                    if general_attempts < self._retries:
+                        await asyncio.sleep(2.0 * general_attempts)
+                        continue
+                    break
+
+            # Model did not succeed. Advance to the next model in the cascade.
+            next_model = await self._advance_model(model)
+            if next_model is None:
+                logger.error("All configured Gemini models exhausted; generation failed.")
+                return None
 
     async def generate_many(self, prompts: list[str], concurrency: int) -> list[str | None]:
         """Generate text for multiple prompts concurrently, bounded by `concurrency`."""

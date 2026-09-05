@@ -127,7 +127,6 @@ async def test_retry_failed_articles_prioritizes_bbc():
         await _retry_failed_articles(
             settings,
             fake_gemini,
-            groq_client=None,
             breaker=breaker,
             today_str="2026-09-04",
             existing_summaries=existing,

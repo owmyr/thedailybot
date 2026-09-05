@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-**Daily Bot** is an async Python pipeline that scrapes news from configurable sources (BBC News in English, G1 in Portuguese), summarizes articles with Google Gemini (and optionally Groq for English sources), and emails tailored digests to Firestore-managed subscribers based on their per-subscriber source preferences. Runs daily via GitHub Actions cron at 13:00 UTC.
+**Daily Bot** is an async Python pipeline that scrapes news from configurable sources (BBC News in English, G1 in Portuguese), summarizes articles with Google Gemini via an automatic quality-first multi-model cascade, and emails tailored digests to Firestore-managed subscribers based on their per-subscriber source preferences. Runs daily via GitHub Actions cron at 13:00 UTC.
 
 - **Package**: `daily-bot` v2.0.0
 - **Python**: 3.12 (3.11+ required)
@@ -40,8 +40,7 @@ src/daily_bot/
 ├── config.py                # Pydantic BaseSettings (reads .env automatically)
 ├── models.py                # ScrapedArticle, Summary, Subscriber, EmailSendResult, Category
 ├── scraper.py               # Async httpx scraper (BBC-specific helpers, _extract_section)
-├── summarizer.py            # AsyncGeminiClient (google-genai SDK), language-aware prompts
-├── groq_client.py           # AsyncGroqClient (groq SDK), routes English sources to Groq when configured
+├── summarizer.py            # AsyncGeminiClient (google-genai SDK), quality-first multi-model cascade
 ├── llm_client.py            # LLMClient protocol (provider-agnostic interface)
 ├── emailer.py               # Jinja2 template -> HTML, SMTP batch dispatch
 ├── db.py                    # Firestore lazy-init data layer (get_all_subscribers, etc.)
@@ -62,8 +61,7 @@ tests/
 │   ├── test_config_and_models.py
 │   ├── test_emailer.py
 │   ├── test_g1_scraper.py   # G1 source URL extraction, article scraping, section mapping
-│   ├── test_groq_client.py  # AsyncGroqClient construction, generate, retry, model selection
-│   ├── test_llm_client.py   # FallbackLLMClient failover, latching, reset
+│   ├── test_multi_model_gemini.py # Gemini multi-model cascade, 503 retry, 429 quota failover
 │   ├── test_priority.py     # Source prioritization (BBC > G1) in parsing and retry
 │   ├── test_scraper.py
 │   ├── test_sources.py
@@ -133,17 +131,16 @@ functions/                   # Cloud Functions (Node.js)
 - All I/O uses `httpx.AsyncClient` + `asyncio.gather`
 - SMTP is blocking -> wrapped in `asyncio.to_thread()`
 - Gemini SDK: `client.aio.models.generate_content()` for async
-- Groq SDK: `client.chat.completions.create()` (async by default)
 - Tests use `asyncio_mode = "auto"` in pytest — no `@pytest.mark.asyncio` needed
 
-### LLM Provider Routing
+### LLM Multi-Model Cascading
 
-- `_select_client(language, groq_client, gemini)` in `__main__.py` configures `FallbackLLMClient(primary=gemini_client, fallback=groq_client)`.
-- **Primary for all sources**: Gemini summarizes all articles (both English BBC and Portuguese G1) to maximize quality.
-- **Automatic Fallback**: If Gemini fails or exhausts quota (`quota_exhausted` latch), `FallbackLLMClient` latches failover and automatically delegates summarization to Groq (when `GROQ_API_KEY` is configured).
-- Both `AsyncGroqClient` and `AsyncGeminiClient` satisfy the `LLMClient` protocol in `llm_client.py` — the same `generate()` / `generate_many()` interface.
-- When `GROQ_API_KEY` is unset, Gemini operates without fallback. Set it in `.env` or as a GitHub secret to enable Groq failover.
-- `AsyncGroqClient` uses simple retry-with-exponential-backoff, with immediate fast-fail on 401 authentication errors.
+- `AsyncGeminiClient` natively implements a quality-first **multi-model cascading fallback**:
+  `gemini-3.8-flash` > `gemini-3.7-flash` > `gemini-3.6-flash` > `gemini-3.5-flash` > `gemini-3.5-flash-lite` > `gemini-3.1-flash-lite`.
+- **Primary for all sources**: Gemini summarizes all articles (both English BBC and Portuguese G1) starting with the highest-tier model (`gemini-3.8-flash`).
+- **503 (Model Overloaded / Busy / UNAVAILABLE)**: Retries up to 6 times (`gemini_busy_retries=6`) with exponential backoff on the *same model* without prematurely switching models.
+- **429 (Resource Exhausted / Quota Limit)**: Latches the model as exhausted for the run and immediately fails over to the next model in the sequence. Each model code has an independent free-tier quota pool, providing ~6x resilience under a single `GOOGLE_API_KEY`.
+- If all configured models exhaust their quotas, `quota_exhausted` is flagged and subsequent requests return `None`.
 
 ### Firestore Collections
 
@@ -157,7 +154,7 @@ functions/                   # Cloud Functions (Node.js)
 
 ### Config (Pydantic BaseSettings)
 
-All settings in `config.py`, loaded from `.env` or env vars. Required: `FIREBASE_CREDENTIALS`, `SENDER_EMAIL`, `SENDER_PASSWORD`. At least one of `GOOGLE_API_KEY` or `GROQ_API_KEY` should be set (otherwise the pipeline cannot summarize any articles). Everything else has defaults. Notable: `SOURCES="bbc,g1"`, `G1_HOMEPAGE_URL="https://g1.globo.com"`, `BBC_NEWS_URL="https://www.bbc.com/news"`, `GROQ_API_KEY=""` (opt-in fallback), `GROQ_MODEL="llama-3.1-8b-instant"`, `GROQ_RETRIES=3`.
+All settings in `config.py`, loaded from `.env` or env vars. Required: `FIREBASE_CREDENTIALS`, `SENDER_EMAIL`, `SENDER_PASSWORD`, `GOOGLE_API_KEY`. Everything else has defaults. Notable: `SOURCES="bbc,g1"`, `G1_HOMEPAGE_URL="https://g1.globo.com"`, `BBC_NEWS_URL="https://www.bbc.com/news"`, `GEMINI_MODELS` (defaults to 6 quality-first Gemini 3.x Flash models), `GEMINI_BUSY_RETRIES=6`.
 
 ### Important Import Bindings
 
@@ -175,7 +172,6 @@ All settings in `config.py`, loaded from `.env` or env vars. Required: `FIREBASE
 ## Testing Notes
 
 - `FakeGeminiClient` in conftest returns scripted responses in order. PT-BR tests need additional scripted responses (chunk + final + category = 3 calls minimum).
-- `FakeGeminiClient` also works as a stand-in for `AsyncGroqClient` in integration tests — both satisfy the `LLMClient` protocol. To exercise the Groq path specifically, see `test_groq_client.py` for the `_StubGroqClient` pattern.
 - `httpx.MockTransport` for HTTP mocking (not `respx` or `aioresponses`)
 - `NoEnvSettings(Settings)` subclass with `env_file=None` isolates tests from `.env`
 - `MockFirestoreClient` in integration tests patches `daily_bot.db.get_db`. Subclass per test with `subscriber_docs=` for different preference scenarios.
@@ -194,7 +190,5 @@ All settings in `config.py`, loaded from `.env` or env vars. Required: `FIREBASE
 - **Subscriber migration**: Existing Firestore subscribers without `sources` field default to `["bbc"]` on read. No manual migration needed.
 - **MIME body in tests**: `SMTP.sendmail()` captures base64-encoded HTML. To assert on rendered content, decode it first using the `_extract_html_body()` helper from `tests/integration/test_subscriber_routing.py`.
 - **BBC article URLs**: Real BBC URLs are `https://www.bbc.com/news/articles/<hash>` — they carry no section in the path. The section must come from page metadata (extracted by `_extract_section()` in `scraper.py`). If you add a new BBC-like source whose URLs also lack a section path, populate `ScrapedArticle.section` in the scrape step.
-- **Gemini free-tier quota**: The free tier is **5 req/min, 20 req/day**. With `SOURCES=bbc,g1` and `article_limit=3` (default), all articles attempt Gemini first. Each short article is 1 call; longer articles (2+ chunks) take 2-3 calls; **category classification is deterministic** (URL pattern + section + title keyword) so it costs 0 calls. The `AsyncGeminiClient` latches a `quota_exhausted` flag on the **second consecutive** 429, which triggers `FallbackLLMClient` to fail over to Groq seamlessly for remaining articles.
-- **Groq fallback**: `GROQ_API_KEY` defaults to an empty string. Without it, all sources use Gemini alone. Set it in `.env` or as a GitHub secret to provide automatic failover whenever Gemini quota is exhausted.
-- **Groq model**: The default `llama-3.1-8b-instant` is available on the Groq free tier. Other Groq models can be selected via `GROQ_MODEL`.
+- **Gemini free-tier quota**: The free tier is **5 req/min, 20 req/day per model endpoint**. With the 6-model cascade, Daily Bot has ~120 requests/day total across models. Each short article is 1 call; longer articles (2+ chunks) take 2-3 calls; **category classification is deterministic** (URL pattern + section + title keyword) so it costs 0 calls. When any model hits 429 quota exhaustion, it immediately fails over to the next model in the quality-first sequence.
 

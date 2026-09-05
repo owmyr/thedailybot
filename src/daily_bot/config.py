@@ -5,8 +5,19 @@ Uses Pydantic BaseSettings for validation and type safety.
 
 from __future__ import annotations
 
-from pydantic import Field, SecretStr, model_validator
+from typing import Any
+
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_GEMINI_MODELS: list[str] = [
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
 
 
 class Settings(BaseSettings):
@@ -18,24 +29,15 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    google_api_key: SecretStr = Field(
-        default=SecretStr(""), description="Google Gemini API key (empty = don't use Gemini)"
-    )
+    google_api_key: SecretStr = Field(default=SecretStr(""), description="Google Gemini API key")
 
-    groq_api_key: SecretStr = Field(
-        default=SecretStr(""),
-        description=(
-            "Groq API key. Used as automatic fallback when Gemini quota is exhausted. "
-            "Empty = use Gemini without fallback."
-        ),
+    gemini_models: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_GEMINI_MODELS),
+        description="Prioritized list of Gemini models to use in order (quality-first).",
     )
-    groq_model: str = Field(
-        default="llama-3.1-8b-instant",
-        description="Groq model name. llama-3.1-8b-instant is active on Groq free tier.",
-    )
-    groq_retries: int = Field(
-        default=3,
-        description="Groq API retry attempts. The free tier is generous (30 req/min) so 3 is usually enough.",
+    gemini_busy_retries: int = Field(
+        default=6,
+        description="Number of retries on 503 (model overloaded/busy) before advancing model.",
     )
 
     firebase_credentials: SecretStr = Field(
@@ -63,10 +65,13 @@ class Settings(BaseSettings):
     )
     article_limit: int = Field(default=3, description="Number of articles to process per source")
 
-    gemini_model: str = Field(default="gemini-2.5-flash", description="Gemini model name")
+    gemini_model: str | None = Field(
+        default=None,
+        description="Optional override for the primary Gemini model name.",
+    )
     gemini_retries: int = Field(
         default=6,
-        description="Gemini retry attempts. Higher values help survive 429 quota errors.",
+        description="Gemini retry attempts for non-quota errors.",
     )
     gemini_min_call_interval_seconds: float = Field(
         default=13.0,
@@ -100,15 +105,32 @@ class Settings(BaseSettings):
 
     log_level: str = Field(default="INFO", description="Logging level")
 
+    @field_validator("gemini_models", mode="before")
+    @classmethod
+    def _parse_gemini_models(cls, v: Any) -> list[str]:
+        if isinstance(v, str):
+            models = [m.strip() for m in v.split(",") if m.strip()]
+            return models or list(DEFAULT_GEMINI_MODELS)
+        if isinstance(v, list):
+            return [str(m).strip() for m in v if str(m).strip()]
+        return list(DEFAULT_GEMINI_MODELS)
+
     @model_validator(mode="after")
     def validate_runtime_settings(self) -> Settings:
         """Reject configurations that cannot run the pipeline safely."""
-        if not (self.google_api_key.get_secret_value() or self.groq_api_key.get_secret_value()):
-            raise ValueError("At least one of GOOGLE_API_KEY or GROQ_API_KEY must be set")
+        if not self.google_api_key.get_secret_value():
+            raise ValueError("GOOGLE_API_KEY must be set")
+        if self.gemini_model:
+            # If a specific gemini_model was requested, ensure it is first in the list
+            if self.gemini_model in self.gemini_models:
+                self.gemini_models.remove(self.gemini_model)
+            self.gemini_models.insert(0, self.gemini_model)
+        if not self.gemini_models:
+            raise ValueError("gemini_models must not be empty")
         if self.article_limit < 1 or self.article_limit > 100:
             raise ValueError("article_limit must be between 1 and 100")
-        if self.gemini_retries < 1 or self.groq_retries < 1:
-            raise ValueError("LLM retry counts must be at least 1")
+        if self.gemini_retries < 1 or self.gemini_busy_retries < 1:
+            raise ValueError("Gemini retry counts must be at least 1")
         if self.chunk_max_words <= 0 or self.summary_min_words < 0:
             raise ValueError("summary word limits must be non-negative and non-zero")
         if self.chunk_max_words <= self.summary_min_words:

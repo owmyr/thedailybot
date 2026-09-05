@@ -9,11 +9,10 @@ from daily_bot.config import Settings, load_settings
 from daily_bot.models import VALID_CATEGORIES, ScrapedArticle, Subscriber, Summary
 
 
-def test_settings_require_at_least_one_api_key(monkeypatch: pytest.MonkeyPatch, tmp_path):
-    # The pipeline cannot produce a digest without at least one provider.
+def test_settings_require_google_api_key(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    # The pipeline requires GOOGLE_API_KEY for Gemini.
     for var in (
         "GOOGLE_API_KEY",
-        "GROQ_API_KEY",
         "FIREBASE_CREDENTIALS",
         "SENDER_EMAIL",
         "SENDER_PASSWORD",
@@ -23,7 +22,7 @@ def test_settings_require_at_least_one_api_key(monkeypatch: pytest.MonkeyPatch, 
     class NoEnvSettings(Settings):
         model_config = {"env_file": None, "extra": "ignore"}
 
-    with pytest.raises(ValidationError, match="At least one"):
+    with pytest.raises(ValidationError, match="GOOGLE_API_KEY must be set"):
         NoEnvSettings(  # type: ignore[call-arg]
             firebase_credentials="{}",
             sender_email="a@b.c",
@@ -31,23 +30,39 @@ def test_settings_require_at_least_one_api_key(monkeypatch: pytest.MonkeyPatch, 
         )
 
 
-def test_settings_groq_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path):
-    # Groq settings have sensible defaults: model=llama-3.3-70b-versatile,
-    # retries=3.
-    for var in ("GOOGLE_API_KEY", "GROQ_API_KEY"):
+def test_settings_gemini_models_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    for var in ("GOOGLE_API_KEY",):
         monkeypatch.delenv(var, raising=False)
 
     class NoEnvSettings(Settings):
         model_config = {"env_file": None, "extra": "ignore"}
 
     settings = NoEnvSettings(  # type: ignore[call-arg]
+        google_api_key="test-key",
         firebase_credentials="{}",
         sender_email="a@b.c",
         sender_password="password",
-        groq_api_key="test-groq-key",
     )
-    assert settings.groq_model == "llama-3.1-8b-instant"
-    assert settings.groq_retries == 3
+    assert settings.gemini_models == [
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+    assert settings.gemini_busy_retries == 6
+
+
+def test_settings_gemini_models_string_parsing():
+    settings = Settings(
+        google_api_key="test-key",
+        firebase_credentials="{}",
+        sender_email="a@b.c",
+        sender_password="password",
+        gemini_models="gemini-3.8-flash, gemini-3.7-flash",  # type: ignore[arg-type]
+    )
+    assert settings.gemini_models == ["gemini-3.8-flash", "gemini-3.7-flash"]
 
 
 def test_settings_require_firebase_credentials(monkeypatch: pytest.MonkeyPatch):
@@ -100,8 +115,15 @@ def test_settings_defaults(test_settings: Settings):
     assert test_settings.smtp_host == "smtp.gmail.com"
     assert test_settings.smtp_port == 465
     assert test_settings.bbc_news_url == "https://www.bbc.com/news"
-    assert test_settings.article_limit == 3
-    assert test_settings.gemini_model == "gemini-2.5-flash"
+    assert test_settings.gemini_models == [
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+    assert test_settings.gemini_busy_retries == 6
     assert test_settings.gemini_retries == 6
     assert test_settings.scrape_concurrency == 5
     assert test_settings.summarize_concurrency == 1

@@ -348,16 +348,11 @@ async def test_continues_to_next_source_when_one_fails(test_settings: Settings, 
     assert articles[0]["source"] == "guardian"
 
 
-async def test_pipeline_gemini_quota_exhaustion_falls_over_to_groq(
-    test_settings: Settings, bbc_stub: dict
-):
-    """When Gemini exhausts quota (returns None), the pipeline seamlessly fails over to Groq."""
-    from pydantic import SecretStr
-
+async def test_pipeline_multi_model_cascading_success(test_settings: Settings, bbc_stub: dict):
+    """When the pipeline runs, articles are summarized using Gemini's multi-model client."""
     from daily_bot.sources import bbc as bbc_mod
 
     test_settings.sources = "bbc"
-    test_settings.groq_api_key = SecretStr("test-groq-key")
 
     async def bbc_fetch(self, client, limit):
         return ["https://bbc.com/article1"]
@@ -379,16 +374,12 @@ async def test_pipeline_gemini_quota_exhaustion_falls_over_to_groq(
     fake_registry = SourceRegistry()
     fake_registry.register("bbc", BBCSource)
 
-    # Gemini fails (e.g. quota exhausted -> returns None)
-    fake_gemini = FakeGeminiClient(responses=[None])
-    # Groq succeeds with fallback summary
-    fake_groq = FakeGeminiClient(responses=["Groq fallback summary"])
+    fake_gemini = FakeGeminiClient(responses=["Multi-model summary"])
     firestore = MockFirestoreClient(subscribers=["a@x.com"])
 
     with (
         patch("daily_bot.db.get_db", return_value=firestore),
         patch("daily_bot.__main__.AsyncGeminiClient", return_value=fake_gemini),
-        patch("daily_bot.__main__.AsyncGroqClient", return_value=fake_groq),
         patch("daily_bot.__main__.default_registry", fake_registry),
         patch("daily_bot.emailer.smtplib.SMTP_SSL", FakeSMTP),
     ):
@@ -400,4 +391,4 @@ async def test_pipeline_gemini_quota_exhaustion_falls_over_to_groq(
     articles = last_set_doc._data.get("articles", [])
     assert len(articles) == 1
     assert articles[0]["title"] == "BBC Title"
-    assert articles[0]["summary"] == "Groq fallback summary"
+    assert articles[0]["summary"] == "Multi-model summary"
