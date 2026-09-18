@@ -1,8 +1,8 @@
-# 🚀 News AI Summarizer & Subscription Service
+# 🤖 The Daily Bot — News AI Summarizer & Subscription Service
 
 A fully automated service that scrapes top stories from multiple news sources (BBC News and G1), uses Google's Gemini AI to generate concise summaries in the source's native language, and emails a daily digest to subscribers. Each subscriber can choose which sources they want in their digest. The project features a public-facing subscription website and is deployed on serverless infrastructure.
 
-![CI](https://github.com/owmyr/NewsSummary/actions/workflows/ci.yml/badge.svg)
+![CI](https://github.com/owmyr/thedailybot/actions/workflows/ci.yml/badge.svg)
 
 ---
 
@@ -125,8 +125,8 @@ The pipeline runs daily at 13:00 UTC via GitHub Actions:
 
 ```bash
 # Clone and install
-git clone https://github.com/owmyr/NewsSummary.git
-cd NewsSummary
+git clone https://github.com/owmyr/thedailybot.git
+cd thedailybot
 pip install -e ".[dev]"
 
 # Configure environment

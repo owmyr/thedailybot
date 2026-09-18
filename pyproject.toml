@@ -1,7 +1,7 @@
 [project]
 name = "daily-bot"
 version = "2.0.0"
-description = "Automated BBC News AI summarizer and email digest"
+description = "News AI Summarizer & Subscription Service"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
