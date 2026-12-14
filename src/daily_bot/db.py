@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from .models import Subscriber
 
 if TYPE_CHECKING:
-    from firebase_admin.firestore import Client
+    from google.cloud.firestore_v1 import Client
 
 logger = logging.getLogger(__name__)
 
@@ -64,15 +64,18 @@ def get_db() -> Client:
     from firebase_admin import firestore as _firestore
 
     creds_json = _load_firebase_credentials()
-    if not creds_json:
+    project_id = os.getenv("FIRESTORE_PROJECT_ID")
+    if creds_json:
+        cred = credentials.Certificate(json.loads(creds_json))
+        firebase_admin.initialize_app(cred)
+    elif project_id:
+        firebase_admin.initialize_app(options={"projectId": project_id})
+    else:
         raise RuntimeError(
             "FIREBASE_CREDENTIALS env var is missing. Set it in your shell "
             "or in the project root .env file as a JSON string."
         )
 
-    creds_dict = json.loads(creds_json)
-    cred = credentials.Certificate(creds_dict)
-    firebase_admin.initialize_app(cred)
     _db = _firestore.client()
     logger.info("Firestore client initialized")
     return _db
@@ -91,10 +94,12 @@ def reset_db() -> None:
         pass
 
 
-def get_existing_summaries(date_str: str) -> list[dict[str, Any]]:
+def get_existing_summaries(
+    date_str: str, *, collection: str = "dailySummaries"
+) -> list[dict[str, Any]]:
     """Return summaries already stored for the given date, or [] if none."""
     db = get_db()
-    doc = db.collection("dailySummaries").document(date_str).get()
+    doc = db.collection(collection).document(date_str).get()
     if not doc.exists:
         return []
     data = doc.to_dict() or {}
@@ -114,7 +119,13 @@ def save_summaries(date_str: str, summaries: list[dict[str, Any]]) -> None:
     logger.info("Saved %d summaries to Firestore for %s", len(summaries), date_str)
 
 
-def append_summary_transactional(date_str: str, summary: dict[str, Any]) -> None:
+def append_summary_transactional(
+    date_str: str,
+    summary: dict[str, Any],
+    *,
+    collection: str = "dailySummaries",
+    replace_url: bool = False,
+) -> None:
     """Append one summary without losing concurrent writes.
 
     Production Firestore uses a transaction so multiple workers can safely
@@ -122,15 +133,19 @@ def append_summary_transactional(date_str: str, summary: dict[str, Any]) -> None
     ``transaction()`` use a process-local lock as a compatibility fallback.
     """
     db = get_db()
-    doc_ref = db.collection("dailySummaries").document(date_str)
+    doc_ref = db.collection(collection).document(date_str)
+
+    def updated_articles(data: dict[str, Any]) -> list[dict[str, Any]]:
+        articles = list(data.get("articles", []))
+        if replace_url:
+            articles = [article for article in articles if article.get("url") != summary["url"]]
+        return [*articles, summary]
 
     if not hasattr(db, "transaction"):
         with _summary_write_lock:
             existing = doc_ref.get()
             data = existing.to_dict() if existing.exists else {}
-            articles = list(data.get("articles", []))
-            articles.append(summary)
-            doc_ref.set({"date": date_str, "articles": articles})
+            doc_ref.set({"date": date_str, "articles": updated_articles(data or {})})
         return
 
     from google.cloud.firestore_v1 import transactional
@@ -139,9 +154,7 @@ def append_summary_transactional(date_str: str, summary: dict[str, Any]) -> None
     def _append(transaction: Any) -> None:
         snapshot = doc_ref.get(transaction=transaction)
         data = snapshot.to_dict() if snapshot.exists else {}
-        articles = list(data.get("articles", []))
-        articles.append(summary)
-        transaction.set(doc_ref, {"date": date_str, "articles": articles})
+        transaction.set(doc_ref, {"date": date_str, "articles": updated_articles(data or {})})
 
     _append(db.transaction())
 

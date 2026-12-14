@@ -27,7 +27,7 @@ from urllib.parse import quote
 
 import jinja2
 
-from .config import Settings
+from .config import Settings, SmtpSettings
 from .models import Summary
 
 logger = logging.getLogger(__name__)
@@ -78,7 +78,7 @@ def _prepare_article(article: Summary) -> dict[str, str]:
     }
 
 
-def render_email_html(summaries: list[Summary]) -> str:
+def render_email_html(summaries: list[Summary], *, coverage_note: str = "") -> str:
     """Render the daily digest as branded, escaped HTML with inlined CSS."""
     template = _jinja_env.get_template("email.html.j2")
     today_date = datetime.now(UTC).strftime("%A, %B %d")
@@ -87,6 +87,7 @@ def render_email_html(summaries: list[Summary]) -> str:
         today_date=today_date,
         articles=[_prepare_article(a) for a in summaries],
         has_articles=bool(summaries),
+        coverage_note=coverage_note,
     )
     try:
         import premailer
@@ -103,10 +104,12 @@ def render_email_html(summaries: list[Summary]) -> str:
         return html
 
 
-def render_email_text(summaries: list[Summary]) -> str:
+def render_email_text(summaries: list[Summary], *, coverage_note: str = "") -> str:
     """Render the daily digest as plain text."""
     today_date = datetime.now(UTC).strftime("%A, %B %d")
     lines = [f"The Daily Bot - {today_date}", "=" * 40, ""]
+    if coverage_note:
+        lines.extend([coverage_note, ""])
     if not summaries:
         lines.append("No news summaries were generated today.")
         return "\n".join(lines)
@@ -122,7 +125,7 @@ def render_email_text(summaries: list[Summary]) -> str:
 
 
 def _build_message(
-    settings: Settings,
+    settings: SmtpSettings,
     recipient: str,
     html_body: str,
     text_body: str | None = None,

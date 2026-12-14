@@ -20,14 +20,26 @@ DEFAULT_GEMINI_MODELS: list[str] = [
 ]
 
 
-class Settings(BaseSettings):
-    """Application settings loaded from environment variables / .env file."""
+class SmtpSettings(BaseSettings):
+    """Settings shared by the legacy pipeline and the scheduled delivery job."""
 
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    sender_email: str = Field(..., description="Sender email address")
+    sender_password: SecretStr = Field(..., description="Sender email app password")
+    smtp_host: str = Field(default="smtp.gmail.com", description="SMTP server host")
+    smtp_port: int = Field(default=465, description="SMTP server port")
+    email_batch_size: int = Field(default=50, ge=1, description="Subscribers per SMTP batch")
+    email_batch_delay_seconds: float = Field(default=2.0, ge=0, description="Delay between batches")
+    log_level: str = Field(default="INFO", description="Logging level")
+
+
+class Settings(SmtpSettings):
+    """Application settings loaded from environment variables / .env file."""
 
     google_api_key: SecretStr = Field(default=SecretStr(""), description="Google Gemini API key")
 
@@ -44,12 +56,6 @@ class Settings(BaseSettings):
         ...,
         description="Full JSON service account as a string",
     )
-
-    sender_email: str = Field(..., description="Sender email address")
-    sender_password: SecretStr = Field(..., description="Sender email app password")
-
-    smtp_host: str = Field(default="smtp.gmail.com", description="SMTP server host")
-    smtp_port: int = Field(default=465, description="SMTP server port")
 
     bbc_news_url: str = Field(
         default="https://www.bbc.com/news",
@@ -73,6 +79,7 @@ class Settings(BaseSettings):
         default=6,
         description="Gemini retry attempts for non-quota errors.",
     )
+    gemini_request_timeout_seconds: float | None = Field(default=None, gt=0)
     gemini_min_call_interval_seconds: float = Field(
         default=13.0,
         description=(
@@ -84,9 +91,6 @@ class Settings(BaseSettings):
 
     chunk_max_words: int = Field(default=600, description="Max words per chunk")
     summary_min_words: int = Field(default=40, description="Min words to attempt summary")
-
-    email_batch_size: int = Field(default=50, description="Subscribers per SMTP batch")
-    email_batch_delay_seconds: float = Field(default=2.0, description="Delay between batches")
 
     scrape_concurrency: int = Field(default=5, description="Max concurrent article scrapes")
     summarize_concurrency: int = Field(
@@ -102,8 +106,6 @@ class Settings(BaseSettings):
     circuit_breaker_cooldown_seconds: float = Field(
         default=30.0, description="Cooldown after circuit trips"
     )
-
-    log_level: str = Field(default="INFO", description="Logging level")
 
     @field_validator("gemini_models", mode="before")
     @classmethod

@@ -101,6 +101,7 @@ class AsyncGeminiClient:
         self._exhausted_models: set[str] = set()
         self._retries = settings.gemini_retries
         self._busy_retries = settings.gemini_busy_retries
+        self._request_timeout = settings.gemini_request_timeout_seconds
         self._min_interval = settings.gemini_min_call_interval_seconds
         self._last_call_at: float | None = None
         self._throttle_lock = asyncio.Lock()
@@ -183,10 +184,11 @@ class AsyncGeminiClient:
             while True:
                 await self._throttle()
                 try:
-                    response = await self._client.aio.models.generate_content(
-                        model=model,
-                        contents=prompt,
-                    )
+                    async with asyncio.timeout(self._request_timeout):
+                        response = await self._client.aio.models.generate_content(
+                            model=model,
+                            contents=prompt,
+                        )
                     self._last_call_at = time.monotonic()
                     text = getattr(response, "text", None)
                     if text:
@@ -268,7 +270,14 @@ class AsyncGeminiClient:
                         code,
                     )
                     break
-                except Exception:
+                except Exception as exc:
+                    if isinstance(exc, TimeoutError) and self._request_timeout is not None:
+                        logger.warning(
+                            "Gemini model '%s' request timed out after %.1fs; advancing model",
+                            model,
+                            self._request_timeout,
+                        )
+                        break
                     general_attempts += 1
                     logger.exception(
                         "Unexpected Gemini error (attempt %d/%d, model=%s)",

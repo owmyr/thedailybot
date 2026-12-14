@@ -95,6 +95,10 @@
       <div class="date">{{ today_date }}</div>
     </div>
 
+    {% if coverage_note %}
+      <p>{{ coverage_note }}</p>
+    {% endif %}
+
     {% if has_articles %}
       {% set sources_present = articles | map(attribute='source') | unique | list %}
       {% if sources_present | length > 1 %}

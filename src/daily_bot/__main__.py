@@ -26,7 +26,9 @@ import logging
 import re
 import sys
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Any
 
 import httpx
 
@@ -41,6 +43,7 @@ from .sources import NewsSource, default_registry
 from .summarizer import AsyncGeminiClient, classify_article, summarize_article
 
 logger = logging.getLogger("daily_bot")
+StoreSummary = Callable[[str, dict[str, Any]], None]
 
 
 def _configure_logging(level: str) -> None:
@@ -105,6 +108,7 @@ async def _process_one(
     date_str: str,
     url: str,
     breaker: CircuitBreaker,
+    store_summary: StoreSummary | None = None,
 ) -> Summary | None:
     """Scrape + summarize one article, saving intermediate state on success."""
     if not breaker.allow():
@@ -146,7 +150,7 @@ async def _process_one(
 
     try:
         await asyncio.to_thread(
-            db.append_summary_transactional,
+            store_summary or db.append_summary_transactional,
             date_str,
             summary.model_dump(),
         )
@@ -170,6 +174,7 @@ async def _process_source(
     date_str: str,
     existing_urls: set[str],
     breaker: CircuitBreaker,
+    store_summary: StoreSummary | None = None,
 ) -> list[Summary]:
     """Fetch, dedup, and process all new articles for a single source."""
     logger.info(
@@ -205,6 +210,7 @@ async def _process_source(
                 date_str,
                 url,
                 breaker,
+                store_summary,
             )
 
     results = await asyncio.gather(
@@ -355,6 +361,55 @@ async def _retry_failed_articles(
     )
 
 
+async def _collect_sources(
+    settings: Settings,
+    gemini: AsyncGeminiClient,
+    breaker: CircuitBreaker,
+    today_str: str,
+    existing_urls: set[str],
+    source_names: list[str],
+    store_summary: StoreSummary | None = None,
+) -> list[Summary]:
+    new_summaries: list[Summary] = []
+    async with _build_client(settings) as http_client:
+        for name in source_names:
+            source = _resolve_source(name, settings)
+            if source is None:
+                continue
+            client = _select_client(source.language, gemini)
+            client_name = type(client).__name__
+            logger.info(
+                "[%s] routing to %s (language=%s)",
+                name,
+                client_name,
+                source.language,
+            )
+            try:
+                produced = await _process_source(
+                    settings,
+                    http_client,
+                    source,
+                    client,
+                    today_str,
+                    existing_urls,
+                    breaker,
+                    store_summary,
+                )
+            except Exception:
+                logger.exception(
+                    "[%s] source processing crashed; continuing with others",
+                    name,
+                )
+                continue
+            # Mark these URLs as seen so a later source doesn't re-summarize them
+            for s in produced:
+                if s.url:
+                    existing_urls.add(s.url)
+            new_summaries.extend(produced)
+
+    return new_summaries
+
+
 async def run_async(
     settings: Settings,
     retry_failed_only: bool = False,
@@ -438,46 +493,13 @@ async def run_async(
             except Exception:
                 logger.exception("Failed to persist re-classified summaries; continuing")
 
-        new_summaries: list[Summary] = []
-
         if retry_failed_only:
             await _retry_failed_articles(settings, gemini, breaker, today_str, existing_summaries)
             return
 
-        async with _build_client(settings) as http_client:
-            for name in source_names:
-                source = _resolve_source(name, settings)
-                if source is None:
-                    continue
-                client = _select_client(source.language, gemini)
-                client_name = type(client).__name__
-                logger.info(
-                    "[%s] routing to %s (language=%s)",
-                    name,
-                    client_name,
-                    source.language,
-                )
-                try:
-                    produced = await _process_source(
-                        settings,
-                        http_client,
-                        source,
-                        client,
-                        today_str,
-                        existing_urls,
-                        breaker,
-                    )
-                except Exception:
-                    logger.exception(
-                        "[%s] source processing crashed; continuing with others",
-                        name,
-                    )
-                    continue
-                # Mark these URLs as seen so a later source doesn't re-summarize them
-                for s in produced:
-                    if s.url:
-                        existing_urls.add(s.url)
-                new_summaries.extend(produced)
+        new_summaries = await _collect_sources(
+            settings, gemini, breaker, today_str, existing_urls, source_names
+        )
 
         summaries: list[Summary] = [*existing_summaries, *new_summaries]
 

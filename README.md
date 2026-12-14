@@ -214,6 +214,7 @@ AGENTS.md                    # Project guide for AI agents / contributors
 - **Lint status**: 0 issues (ruff)
 - **Active sources**: BBC News, G1
 - **Cron schedule**: Daily at 13:00 UTC
+- **Cloud delivery rollout**: See [Scheduled digest delivery](docs/scheduled-delivery.md) for shadow testing, monitoring, and cutover.
 
 ---
 

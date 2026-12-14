@@ -1,0 +1,17 @@
+{
+  "displayName": "Daily Bot delivery check",
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "Digest job or scheduler reported an error",
+      "conditionMatchedLog": {
+        "filter": "severity>=ERROR AND ((resource.type=\"cloud_run_job\" AND resource.labels.job_name =~ \"^daily-digest-\" AND (jsonPayload.event=\"digest_watchdog\" OR jsonPayload.event=\"digest_phase_error\" OR log_id(\"run.googleapis.com/varlog/system\"))) OR (resource.type=\"cloud_scheduler_job\" AND resource.labels.job_id =~ \"^daily-digest-\"))"
+      }
+    }
+  ],
+  "alertStrategy": {
+    "notificationRateLimit": {"period": "900s"},
+    "autoClose": "86400s"
+  },
+  "enabled": true
+}

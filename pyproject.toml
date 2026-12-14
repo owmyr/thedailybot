@@ -17,6 +17,7 @@ dependencies = [
     "pydantic-settings>=2.3.0",
     "jinja2>=3.1.0",
     "premailer>=3.10",
+    "tzdata>=2024.1",
 ]
 
 [project.optional-dependencies]

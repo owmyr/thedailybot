@@ -36,6 +36,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name == 'workflow_dispatch' || vars.DAILY_BOT_CLOUD_ACTIVE != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -61,8 +62,16 @@ jobs:
           SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
           SENDER_PASSWORD: ${{ secrets.SENDER_PASSWORD }}
           SOURCES: 'bbc,g1'
+          RUN_MODE: ${{ inputs.mode }}
+          CLOUD_ACTIVE: ${{ vars.DAILY_BOT_CLOUD_ACTIVE }}
         run: |
-          if [ "${{ inputs.mode }}" = "retry-failed" ]; then
+          if [ "$CLOUD_ACTIVE" = "true" ]; then
+            if [ "$RUN_MODE" = "retry-failed" ]; then
+              python -m daily_bot.scheduled prep --live
+            else
+              python -m daily_bot.scheduled send --live
+            fi
+          elif [ "$RUN_MODE" = "retry-failed" ]; then
             python -m daily_bot --retry-failed
           else
             python -m daily_bot
