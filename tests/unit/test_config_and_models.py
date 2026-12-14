@@ -273,7 +273,7 @@ def test_parse_args_defaults():
     from daily_bot.__main__ import _parse_args
 
     args = _parse_args([])
-    assert args == {"retry_failed_only": False, "dry_run": False, "to": ""}
+    assert args == {"retry_failed_only": False, "dry_run": False, "to": "", "morning": False}
 
 
 def test_parse_args_flags():
@@ -283,6 +283,7 @@ def test_parse_args_flags():
     assert _parse_args(["--dry-run"])["dry_run"] is True
     assert _parse_args(["--retry-failed"])["retry_failed_only"] is True
     assert _parse_args(["--to", "alice@example.com"])["to"] == "alice@example.com"
+    assert _parse_args(["--morning"])["morning"] is True
 
 
 def test_parse_args_invalid_to():

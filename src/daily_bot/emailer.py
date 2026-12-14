@@ -22,6 +22,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from functools import partial
 from pathlib import Path
 from urllib.parse import quote
 
@@ -175,18 +176,23 @@ def _send_batch_sync(
     batch: list[str],
     html_body: str,
     text_body: str,
+    deadline: datetime | None = None,
 ) -> list[tuple[str, bool, str | None]]:
     """Send to all recipients in a batch reusing a single authenticated connection."""
     results: list[tuple[str, bool, str | None]] = []
     if not batch:
         return results
+    if deadline and datetime.now(UTC) >= deadline:
+        return [(email, False, "delivery window closed") for email in batch]
 
     try:
-        raw_server = smtplib.SMTP_SSL(
+        connect = partial(
+            smtplib.SMTP_SSL,
             settings.smtp_host,
             settings.smtp_port,
             context=ssl.create_default_context(),
         )
+        raw_server = connect(timeout=10.0) if deadline else connect()
         server = raw_server.__enter__() if hasattr(raw_server, "__enter__") else raw_server
         server.login(settings.sender_email, settings.sender_password.get_secret_value())
     except smtplib.SMTPAuthenticationError as auth_err:
@@ -196,7 +202,12 @@ def _send_batch_sync(
         raise
 
     try:
-        for email in batch:
+        for index, email in enumerate(batch):
+            if deadline and datetime.now(UTC) >= deadline:
+                results.extend(
+                    (address, False, "delivery window closed") for address in batch[index:]
+                )
+                break
             message = _build_message(settings, email, html_body, text_body)
             sent = False
             err_msg: str | None = None
@@ -204,6 +215,13 @@ def _send_batch_sync(
                 server.sendmail(settings.sender_email, email, message.as_string())
                 sent = True
             except smtplib.SMTPServerDisconnected:
+                if deadline:
+                    # Gmail might already have accepted the message before the connection dropped.
+                    results.append((email, False, "SMTP disconnected; delivery outcome unknown"))
+                    results.extend(
+                        (address, False, "SMTP connection lost") for address in batch[index + 1 :]
+                    )
+                    break
                 logger.warning("SMTP disconnected sending to %s; reconnecting", email)
                 try:
                     raw_server = smtplib.SMTP_SSL(
@@ -305,6 +323,8 @@ async def send_daily_digest_async(
     summaries: list[Summary],
     subscribers: list[str],
     on_result: ResultCallback | None = None,
+    *,
+    deadline: datetime | None = None,
 ) -> tuple[int, int]:
     """Async version of send_daily_digest.
 
@@ -332,7 +352,7 @@ async def send_daily_digest_async(
         batch = subscribers[start : start + batch_size]
         try:
             results = await asyncio.to_thread(
-                _send_batch_sync, settings, batch, html_body, text_body
+                _send_batch_sync, settings, batch, html_body, text_body, deadline
             )
         except smtplib.SMTPAuthenticationError as auth_err:
             for email in batch:

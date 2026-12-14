@@ -27,6 +27,7 @@ import re
 import sys
 from collections import defaultdict
 from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -41,6 +42,7 @@ from .sources import NewsSource, default_registry
 from .summarizer import AsyncGeminiClient, classify_article, summarize_article
 
 logger = logging.getLogger("daily_bot")
+SAO_PAULO = ZoneInfo("America/Sao_Paulo")
 
 
 def _configure_logging(level: str) -> None:
@@ -355,11 +357,59 @@ async def _retry_failed_articles(
     )
 
 
+async def _collect_sources(
+    settings: Settings,
+    gemini: AsyncGeminiClient,
+    breaker: CircuitBreaker,
+    date_str: str,
+    existing_urls: set[str],
+    source_names: list[str],
+) -> list[Summary]:
+    new_summaries: list[Summary] = []
+    async with _build_client(settings) as http_client:
+        for name in source_names:
+            source = _resolve_source(name, settings)
+            if source is None:
+                continue
+            client = _select_client(source.language, gemini)
+            client_name = type(client).__name__
+            logger.info(
+                "[%s] routing to %s (language=%s)",
+                name,
+                client_name,
+                source.language,
+            )
+            try:
+                produced = await _process_source(
+                    settings,
+                    http_client,
+                    source,
+                    client,
+                    date_str,
+                    existing_urls,
+                    breaker,
+                )
+            except Exception:
+                logger.exception(
+                    "[%s] source processing crashed; continuing with others",
+                    name,
+                )
+                continue
+            # Mark these URLs as seen so a later source doesn't re-summarize them
+            for s in produced:
+                if s.url:
+                    existing_urls.add(s.url)
+            new_summaries.extend(produced)
+    return new_summaries
+
+
 async def run_async(
     settings: Settings,
     retry_failed_only: bool = False,
     dry_run: bool = False,
     to: str = "",
+    *,
+    morning: bool = False,
 ) -> None:
     """Execute the full daily pipeline asynchronously.
 
@@ -379,8 +429,21 @@ async def run_async(
             existing subscriber; groups that don't contain this address
             are skipped. Use for verifying updated template content without
             spamming the full list.
+        morning: Bound preparation and delivery to the São Paulo schedule.
     """
-    today_str = datetime.now(UTC).strftime("%Y-%m-%d")
+    prep_cutoff = delivery_start = delivery_cutoff = None
+    now = datetime.now(UTC)
+    if morning:
+        now = now.astimezone(SAO_PAULO)
+        planned = now.replace(hour=9, minute=37, second=0, microsecond=0)
+        delivery_start = planned.replace(hour=10, minute=0)
+        prep_cutoff = delivery_start.replace(minute=25)
+        delivery_cutoff = delivery_start.replace(minute=30)
+        if not planned <= now < delivery_cutoff:
+            logger.warning("Morning digest skipped because the run started outside its window")
+            return
+
+    today_str = now.strftime("%Y-%m-%d")
     logger.info("=== The Daily Bot starting (date=%s) ===", today_str)
 
     health.reset_stale_run()
@@ -408,6 +471,7 @@ async def run_async(
         for a in existing:
             if a.get("url"):
                 existing_urls.add(str(a["url"]))
+        existing_urls_at_start = existing_urls.copy() if morning else set()
         logger.info("Already summarized today: %d articles", len(existing_urls))
 
         existing_summaries: list[Summary] = []
@@ -438,48 +502,34 @@ async def run_async(
             except Exception:
                 logger.exception("Failed to persist re-classified summaries; continuing")
 
-        new_summaries: list[Summary] = []
-
         if retry_failed_only:
             await _retry_failed_articles(settings, gemini, breaker, today_str, existing_summaries)
             return
 
-        async with _build_client(settings) as http_client:
-            for name in source_names:
-                source = _resolve_source(name, settings)
-                if source is None:
-                    continue
-                client = _select_client(source.language, gemini)
-                client_name = type(client).__name__
-                logger.info(
-                    "[%s] routing to %s (language=%s)",
-                    name,
-                    client_name,
-                    source.language,
+        try:
+            async with asyncio.timeout(
+                max(0, (prep_cutoff - datetime.now(UTC)).total_seconds()) if prep_cutoff else None
+            ):
+                new_summaries = await _collect_sources(
+                    settings, gemini, breaker, today_str, existing_urls, source_names
                 )
-                try:
-                    produced = await _process_source(
-                        settings,
-                        http_client,
-                        source,
-                        client,
-                        today_str,
-                        existing_urls,
-                        breaker,
-                    )
-                except Exception:
-                    logger.exception(
-                        "[%s] source processing crashed; continuing with others",
-                        name,
-                    )
-                    continue
-                # Mark these URLs as seen so a later source doesn't re-summarize them
-                for s in produced:
-                    if s.url:
-                        existing_urls.add(s.url)
-                new_summaries.extend(produced)
+        except TimeoutError:
+            if not morning:
+                raise
+            logger.warning("Preparation cutoff reached; dispatch will use saved stories")
+            new_summaries = [
+                Summary(**article)
+                for article in db.get_existing_summaries(today_str)
+                if article.get("title") and article.get("url") not in existing_urls_at_start
+            ]
 
         summaries: list[Summary] = [*existing_summaries, *new_summaries]
+        if morning:
+            summaries = [
+                article
+                for article in summaries
+                if article.summary.strip() and article.summary.strip() != FAILED_PLACEHOLDER
+            ]
 
         if not summaries:
             logger.error("No summaries produced; aborting dispatch")
@@ -514,9 +564,20 @@ async def run_async(
             key = tuple(sorted(sub.sources))
             preference_groups[key].append(sub.email)
 
+        if delivery_start:
+            await asyncio.sleep(max(0, (delivery_start - datetime.now(UTC)).total_seconds()))
+
+        if delivery_cutoff and datetime.now(UTC) >= delivery_cutoff:
+            logger.warning("Morning delivery window closed before dispatch")
+            health.record_run_failure(today_str, "morning_delivery_window_closed")
+            return
+
         sent, failed = 0, 0
         total_recipients = 0
         for sources_key, emails in preference_groups.items():
+            if delivery_cutoff and datetime.now(UTC) >= delivery_cutoff:
+                logger.warning("Morning delivery cutoff reached")
+                break
             # --to filter: keep only the requested recipient (must be a
             # real subscriber). If --to is set and this group doesn't
             # contain that address, skip the group entirely.
@@ -568,6 +629,7 @@ async def run_async(
                 relevant_summaries,
                 emails,
                 on_result=lambda email, status, error: _safe_log(today_str, email, status, error),
+                deadline=delivery_cutoff,
             )
             sent += group_sent
             failed += group_failed
@@ -608,6 +670,8 @@ def run(
     retry_failed_only: bool = False,
     dry_run: bool = False,
     to: str = "",
+    *,
+    morning: bool = False,
 ) -> None:
     """Synchronous entry point: configure logging, then run the async pipeline.
 
@@ -627,6 +691,7 @@ def run(
             retry_failed_only=retry_failed_only,
             dry_run=dry_run,
             to=to,
+            morning=morning,
         )
     )
 
@@ -662,11 +727,19 @@ def _parse_args(argv: list[str]) -> dict[str, object]:
         metavar="EMAIL",
         help="Send only to this existing subscriber.",
     )
+    parser.add_argument(
+        "--morning",
+        action="store_true",
+        help="Prepare today's digest and send only from 10:00 to 10:30 in São Paulo.",
+    )
     parsed = parser.parse_args(argv)
+    if parsed.morning and parsed.retry_failed:
+        parser.error("--morning is for full daily runs")
     return {
         "retry_failed_only": parsed.retry_failed,
         "dry_run": parsed.dry_run,
         "to": parsed.to,
+        "morning": parsed.morning,
     }
 
 
@@ -699,6 +772,7 @@ def main() -> None:
         retry_failed_only=bool(args["retry_failed_only"]),
         dry_run=is_dry_run,
         to=to_email,
+        morning=bool(args["morning"]),
     )
 
 

@@ -213,7 +213,18 @@ AGENTS.md                    # Project guide for AI agents / contributors
 - **Test coverage**: 82% (275 tests)
 - **Lint status**: 0 issues (ruff)
 - **Active sources**: BBC News, G1
-- **Cron schedule**: Daily at 13:00 UTC
+- **Cron schedule**: The existing delivery runs at 13:00 UTC, 10:00 a.m. in
+  São Paulo. A second schedule at 12:37 UTC measures GitHub's trigger timing
+  without sending email.
+- **Trial and cutover**: Review seven consecutive days of `timing-probe`
+  job summaries. Count a missing run or a runner reached after 10:05 a.m.
+  São Paulo time as a missed day. If the timing meets the delivery target,
+  set the GitHub repository Actions variable `DAILY_BOT_OFF_HOUR` to `true`
+  between editions, after any outstanding legacy run finishes. That enables
+  the 9:37 a.m. start, caps Gemini request time at 90 seconds, and sends from
+  10:00 through 10:30 a.m. using stories ready by 10:25. Unset the variable
+  between editions to restore the original schedule. All times are São Paulo
+  local time unless marked UTC.
 
 ---
 

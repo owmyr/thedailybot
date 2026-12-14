@@ -73,6 +73,7 @@ class Settings(BaseSettings):
         default=6,
         description="Gemini retry attempts for non-quota errors.",
     )
+    gemini_request_timeout_seconds: float | None = Field(default=None, gt=0)
     gemini_min_call_interval_seconds: float = Field(
         default=13.0,
         description=(
